@@ -85,9 +85,11 @@ feature stays hidden.
 ```sh
 ./gradlew testDebugUnitTest assembleDebug lint     # app/build/outputs/apk/debug/app-debug.apk
 python3 tools/airplay/check_apk.py app/build/outputs/apk/debug/app-debug.apk   # native packaging (CI runs it)
+tools/airplay/hosttest/run.sh                      # receiver against hostile input, on this computer (CI runs it)
 ```
 
-CI (`.github/workflows/build.yml`) runs the same command on every pull request and must pass. `main` is protected:
+CI (`.github/workflows/build.yml`) runs the same commands on every pull request and must pass;
+lint errors fail it. `main` is protected:
 open a pull request.
 
 ## Layout

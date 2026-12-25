@@ -40,3 +40,14 @@ jobs:
         with:
           name: glassos-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+  # The receiver's network code, built for this machine with sanitizers and sent normal and hostile input.
+  mirroring-host-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL headers and CMake
+        run: sudo apt-get update -q && sudo apt-get install -yq cmake libssl-dev
+      - name: Send the screen-mirroring library normal and hostile input
+        run: tools/airplay/hosttest/run.sh
