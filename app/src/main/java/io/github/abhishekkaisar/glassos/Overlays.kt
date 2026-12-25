@@ -428,17 +428,21 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
         val lockedCount = AppLock.locked.count { p -> HomeShare.apps?.any { it.pkg == p } ?: true }
         lockRow.valueView.text = if (lockedCount == 0) "Off" else if (lockedCount == 1) "1 app" else "$lockedCount apps"
         nameRow.valueView.text = act.prefs.name.ifEmpty { "Not set" }
-        countryRow.valueView.text = act.prefs.country.ifEmpty { "Not set" }.let { c -> if (c.length == 2) java.util.Locale("", c).displayCountry else c }
+        countryRow.valueView.text = java.util.Locale("", act.prefs.effectiveCountry).displayCountry
         shelfRow.valueView.text = HeroRepo.sourceLabel(act.prefs.topShelf)
         keyRow.valueView.text = when {
             act.prefs.tmdbKey.isNotEmpty() -> "Your key"
             BuildConfig.TMDB_API_KEY.isNotEmpty() -> "Built in"
             else -> "Not set"
         }
-        permsRow.valueView.text = "${Grants.ALL.count { it.isGranted(context) }} of ${Grants.ALL.size}"
+        val grants = Grants.available(context)
+        permsRow.valueView.text = "${grants.count { it.isGranted(context) }} of ${grants.size}"
         bgRow.valueView.text = WallpaperStore.label(act.prefs.scene)
-        replaceRow.valueView.text = if (act.prefs.replaceHome) "On" else "Off"
-        homeAppRow.valueView.text = if (Platform.isDefaultHome(context)) "GlassOS" else "Not GlassOS"
+        // As the default home, GlassOS opens on Home itself and the watcher never runs: there is nothing to replace.
+        val isHome = Platform.isDefaultHome(context)
+        replaceRow.available = !isHome
+        replaceRow.valueView.text = if (isHome) "Not needed" else if (act.prefs.replaceHome) "On" else "Off"
+        homeAppRow.valueView.text = if (isHome) "GlassOS" else "Not GlassOS"
         updateMirroring()
     }
 

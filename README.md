@@ -209,6 +209,16 @@ Backups include layout, folders, display and scenery choices. They exclude crede
 
 Persistent Home/startup and privacy opt-outs were checked after reboot during the earlier device setup; reboots have not been retested on a physical device since. Other physical models and older Fire OS versions are not validated. See [validation details and screenshots](docs/VALIDATION.md). The app retains minSdk 22; that is not a claim that the GhostLock/Launcher Manager method works on every supported Android version.
 
+## Companion apps
+
+Other people's apps that work alongside GlassOS. They are not part of GlassOS and not maintained here: read their own
+README before you install one.
+
+- [TV Button](https://github.com/Ancordss/tv-button) (GPL-3.0): Home twice opens a deck of your recent apps, and the
+  remote's spare button opens an app you choose. It fills the gap on Google TV once the stock launcher is turned off,
+  which takes the recent apps screen with it. It works through an accessibility service, which can see the screen of
+  the app in front.
+
 ## Building
 
 Use **JDK 17**, Android SDK platform **34**, and build tools **34.0.0**. Screen Mirroring's native receiver also needs **NDK 27.0.12077973** and **CMake 3.22.1** (`sdkmanager "ndk;27.0.12077973" "cmake;3.22.1"`), plus perl, GNU make, patch and python3 on the host to build OpenSSL from source. The first build downloads the OpenSSL source once (SHA-256 checked) into `.cache/airplay-downloads/`; later builds reuse it offline. To build without it, add `-Pglassos.airplay.native=false`; the feature then stays hidden.

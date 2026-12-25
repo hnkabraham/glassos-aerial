@@ -217,6 +217,7 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         liveGlass = null
         // Screen Mirroring's status listeners, if a panel was open.
         if (::settings.isInitialized) settings.release()
+        // The overlay is removed with Control Center open when it hands over to MainActivity.
         if (::cc.isInitialized) cc.release()
         labelAnim?.cancel()
         main.removeCallbacksAndMessages(null)
@@ -800,6 +801,8 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
     fun updateTime() {
         if (!::gear.isInitialized) return
         gear.time = CinemaClock.time(ctx)
+        // With the clock: when Glass comes to the front (after the VPN app, say) and every minute.
+        gear.vpn = Net.vpnActive(ctx)
         if (::cinemaClock.isInitialized) cinemaClock.update()
         if (cinema) positionCinemaClock()
         // The minute tick, time and time zone changes all land here: night mode follows them without a timer.
@@ -876,14 +879,45 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
 
     // ---------- Apps and grid ----------
 
-    fun loadApps() {
+    /** Callbacks for the load in flight: a newer load replaces its result, so they run when the newest is shown. */
+    private val afterLoad = ArrayList<() -> Unit>()
+    private var loadingApps = false
+
+    /** Reads the installed apps again; [then] runs on the main thread once this home shows them. Main thread only. */
+    fun loadApps(then: (() -> Unit)? = null) {
+        then?.let { afterLoad.add(it) }
+        loadingApps = true
         val token = ++appsToken
         worker.execute {
             val list = try { AppRepo.load(ctx) } catch (e: Exception) { emptyList() }
             HomeShare.apps = list
-            ui { if (token == appsToken) applyApps(list) }
+            ui {
+                if (token != appsToken) return@ui
+                loadingApps = false
+                applyApps(list)
+                val run = afterLoad.toList()
+                afterLoad.clear()
+                run.forEach { it() }
+            }
         }
     }
+
+    /**
+     * Reloads the app list when the custom icons folder changed since it was loaded. The folder is listed on the
+     * worker: this runs as Glass comes to the front, while it takes over from the overlay.
+     */
+    fun reloadAppsIfArtChanged(then: (() -> Unit)? = null) {
+        if (!worker.isShutdown) worker.execute { if (AppRepo.customArtChanged(ctx)) ui { loadApps(then) } }
+    }
+
+    /** Runs [then] once the app list is loaded: at once when it is, else after the load in flight (starting one if none is). */
+    fun whenAppsLoaded(then: () -> Unit) {
+        if (HomeShare.apps != null) { then(); return }
+        if (loadingApps) afterLoad.add(then) else loadApps(then)
+    }
+
+    /** Shows the app list another home loaded ([HomeShare.apps]), in place when the same apps are shown. */
+    fun takeApps() { HomeShare.apps?.let { applyApps(it) } }
 
     private fun applyApps(list: List<AppEntry>) {
         apps = list
@@ -913,16 +947,19 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
             if (folderPanel.isOpen) folderPanel.refresh()
             return
         }
-        // While an app is being moved the lists on screen differ from the saved ones; with the same apps installed
-        // and shown, the move carries on where it is.
+        // While an app is being moved (held OK, or picked up in Edit top row) the lists on screen differ from the
+        // saved ones; with the same apps installed and shown, the move carries on where it is.
         val shown = e.keys
-        if (movingPkg != null && dockPkgs.size + drawerPkgs.size == shown.size && shown.containsAll(dockPkgs) &&
+        val moving = movingPkg != null || pickedIndex >= 0
+        if (moving && dockPkgs.size + drawerPkgs.size == shown.size && shown.containsAll(dockPkgs) &&
             shown.containsAll(drawerPkgs)) {
             setLists(ArrayList(dockPkgs), ArrayList(drawerPkgs), refresh = true)
             return
         }
         // The app list changed under a move (an install or uninstall): the move ends unsaved.
         if (movingPkg != null) endMove()
+        // The rebuilt shelf has no picked tile; left set, the index would move whichever app is at it now.
+        pickedIndex = -1
         if (appMenu.isOpen) appMenu.close()
         dockPkgs.clear()
         dockPkgs.addAll(dock)

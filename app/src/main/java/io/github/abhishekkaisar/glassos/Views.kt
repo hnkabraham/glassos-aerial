@@ -400,6 +400,9 @@ class UserPill(ctx: Context) : View(ctx) {
             if (v?.degrees == field?.degrees && v?.sky == field?.sky && v?.day == field?.day) { field = v; return }
             field = v; requestLayout(); invalidate()
         }
+    /** A VPN is connected: a small shield before the time, like the VPN badge in a phone's status bar. */
+    var vpn = false
+        set(v) { if (v != field) { field = v; requestLayout(); invalidate() } }
 
     private val glass = GlassPainter().apply {
         tint = 0.20f; tintColor = 0xFFFFF4E8.toInt(); sheen = 0.10f; highlight = 0.40f; border = 0.14f; stroke = ctx.dp(0.6f); clear = true
@@ -412,6 +415,9 @@ class UserPill(ctx: Context) : View(ctx) {
     private val circle = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val m = Matrix()
+    /** The glass silhouette at the avatar's size, drawn once: the pill redraws with every Top Shelf frame. */
+    private var silhouette: Bitmap? = null
+    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val timeText = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Fonts.medium; textSize = ctx.dp(13f); color = Color.WHITE
     }
@@ -427,6 +433,12 @@ class UserPill(ctx: Context) : View(ctx) {
     private val gapW = ctx.dp(9f)
     private val icon = ctx.dp(17f)
     private val gapI = ctx.dp(4f)
+    // The VPN shield: the Control Center VPN tab's outline at the height of the time's digits.
+    private val shieldH = ctx.dp(5.6f)
+    private val shieldW = shieldH * 1.44f
+    private val shieldGap = ctx.dp(5f)
+    private val shield = Path()
+    private val shieldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
 
     init {
         isFocusable = true
@@ -436,9 +448,10 @@ class UserPill(ctx: Context) : View(ctx) {
     }
 
     private fun weatherWidth(): Float = weather?.let { gapW + icon + gapI + timeText.measureText(it.degrees) } ?: 0f
+    private val shieldSpace get() = if (vpn) shieldW + shieldGap else 0f
 
     override fun onMeasure(w: Int, hs: Int) {
-        val width = padL + timeText.measureText(time) + weatherWidth() + gapT + av + inset
+        val width = padL + shieldSpace + timeText.measureText(time) + weatherWidth() + gapT + av + inset
         setMeasuredDimension(Math.ceil(width.toDouble()).toInt(), h)
     }
 
@@ -503,10 +516,21 @@ class UserPill(ctx: Context) : View(ctx) {
             shadowStep = q
             if (q > 0) timeText.setShadowLayer(dp(3f), 0f, dp(0.5f), alphaOf(Color.BLACK, 0.35f * q / 8f)) else timeText.clearShadowLayer()
         }
+        if (vpn) {
+            val sx = padL + shieldW / 2
+            val s = shieldH
+            shield.reset()
+            shield.moveTo(sx, cy - s * 0.9f)
+            shield.lineTo(sx + s * 0.72f, cy - s * 0.6f)
+            shield.cubicTo(sx + s * 0.72f, cy + s * 0.2f, sx + s * 0.4f, cy + s * 0.66f, sx, cy + s * 0.92f)
+            shield.cubicTo(sx - s * 0.4f, cy + s * 0.66f, sx - s * 0.72f, cy + s * 0.2f, sx - s * 0.72f, cy - s * 0.6f)
+            shield.close()
+            c.drawPath(shield, shieldPaint)
+        }
         val baseline = cy - (timeText.ascent() + timeText.descent()) / 2
-        c.drawText(time, padL, baseline, timeText)
+        c.drawText(time, padL + shieldSpace, baseline, timeText)
         weather?.let { wx ->
-            val x = padL + timeText.measureText(time) + gapW
+            val x = padL + shieldSpace + timeText.measureText(time) + gapW
             WeatherIcon.draw(c, wx.sky, wx.day, x + icon / 2, cy, icon)
             c.drawText(wx.degrees, x + icon + gapI, baseline, timeText)
         }
@@ -521,7 +545,8 @@ class UserPill(ctx: Context) : View(ctx) {
             avatarPaint.shader.setLocalMatrix(m)
             c.drawCircle(cx, cy, av / 2, avatarPaint)
         } else {
-            Profile.drawSilhouette(c, cx, cy, av / 2)
+            val sb = silhouette ?: Profile.silhouette(Math.ceil(av.toDouble()).toInt()).also { silhouette = it }
+            c.drawBitmap(sb, cx - sb.width / 2f, cy - sb.height / 2f, bmpPaint)
         }
         ring.strokeWidth = dp(0.6f)
         ring.color = 0x33FFFFFF
@@ -568,6 +593,15 @@ open class RowView(ctx: Context, title: String) : LinearLayout(ctx) {
     val titleView = TextView(ctx)
     val valueView = TextView(ctx)
     var onClick: (() -> Unit)? = null
+    /** False dims the row and lets focus pass over it: a setting that does not apply right now. */
+    var available = true
+        set(v) {
+            if (field == v) return
+            field = v
+            isFocusable = v
+            isClickable = v
+            applyColours(focus.amount)
+        }
     private val focus = FocusAnim(this, 1.03f) { f -> applyColours(f); invalidate() }
     private val rect = RectF()
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -593,6 +627,11 @@ open class RowView(ctx: Context, title: String) : LinearLayout(ctx) {
     }
 
     private fun applyColours(f: Float) {
+        if (!available) {
+            titleView.setTextColor(0x66FFFFFF)
+            valueView.setTextColor(0x4DFFFFFF)
+            return
+        }
         titleView.setTextColor(lerpColor(0xF2FFFFFF.toInt(), 0xFF101218.toInt(), f))
         valueView.setTextColor(lerpColor(0xCCFFFFFF.toInt(), 0xFF50545E.toInt(), f))
     }

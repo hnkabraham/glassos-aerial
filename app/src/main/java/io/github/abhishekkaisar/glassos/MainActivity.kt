@@ -17,7 +17,7 @@ class MainActivity : Activity(), HomeHost {
         private set
 
     private val pkgReceiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) { HomeOverlay.discardSpare(); home.loadApps() }
+        override fun onReceive(c: Context, i: Intent) { home.loadApps { HomeOverlay.appsChanged() } }
     }
     private val timeReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) { home.updateTime() }
@@ -66,6 +66,8 @@ class MainActivity : Activity(), HomeHost {
         main.removeCallbacks(prepareOverlay)
         HomeOverlay.discardSpare()
         home.onResumed()
+        // Icons added to or changed in Pictures/Glass/icons show when Glass is back in front.
+        home.reloadAppsIfArtChanged { HomeOverlay.appsChanged() }
         HomeWatcher.sync(this)
         AppLockGuard.sync(this)
         // Screen Mirroring is on but this process knows of no receiver (it started after the receiver died): start it.
