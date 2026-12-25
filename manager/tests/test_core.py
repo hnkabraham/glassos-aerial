@@ -18,6 +18,7 @@ from core import (
     address,
     ambient_state,
     atomic_json,
+    build_record,
     digest,
     glass_reply,
     ip_place,
@@ -26,6 +27,8 @@ from core import (
     screensaver_options,
     setting_value,
     sun_location,
+    CERT,
+    CURRENT_BUILD,
     DREAM,
     IP_LOOKUP,
     IP_LOOKUP_FAILED,
@@ -187,6 +190,38 @@ class ScreensaverTV(MemoryDevice):
 
     def writes(self):
         return [c for c in self.commands if c[0] == "settings" and c[1] in ("put", "delete")]
+
+
+class UpdateTV(MemoryDevice):
+    """A TV with GlassOS installed, as `pm` and `dumpsys` report it. Installing puts the APK in its place."""
+
+    APK = "/data/app/glassos/base.apk"
+
+    def __init__(self, version, code):
+        super().__init__()
+        self.version = version
+        self.code = code
+        self.files[self.APK] = b"installed"
+
+    def adb(self, *args, **kwargs):
+        if args[0] == "pull":
+            Path(args[2]).write_bytes(self.files[args[1]])
+        elif args[0] == "install":
+            self.files[self.APK] = Path(args[-1]).read_bytes()
+        return super().adb(*args, **kwargs)
+
+    def shell(self, *args, **kwargs):
+        super().shell(*args, **kwargs)
+        if args[:3] == ("pm", "list", "packages"):
+            return "package:" + PACKAGE
+        if args[:2] == ("pm", "path"):
+            return "package:" + self.APK
+        if args[0] == "dumpsys":
+            return f"    versionCode={self.code} minSdk=22 targetSdk=34\n    versionName={self.version}"
+        return ""
+
+    def installs(self):
+        return [c for c in self.commands if c[0] == "install"]
 
 
 class CoreTests(unittest.TestCase):
@@ -416,6 +451,233 @@ class CoreTests(unittest.TestCase):
             with self.assertRaisesRegex(Error, "signing certificate"):
                 m.update("test", lambda _: None)
         m.device.assert_not_called()
+
+    # ---------- The build "Update GlassOS" installs ----------
+
+    def bundle(self, current=True, old=True):
+        """A bundle with the older record (1.5.0) and, if `current`, current-build.json for 1.7.0."""
+        root = self.root / "bundle"
+        work = root / "work-session-2026-10-24/aerial-work"
+        work.mkdir(parents=True)
+        if old:
+            apk = work / "GlassOS-1.5.0.apk"
+            apk.write_bytes(b"1.5.0 8")
+            atomic_json(
+                work / "active-build.json",
+                {"apk_file": apk.name, "apk_sha256": digest(apk), "version_code": 8},
+            )
+        if current:
+            apk = root / "builds/GlassOS-1.7.0.apk"
+            apk.parent.mkdir()
+            apk.write_bytes(b"1.7.0 11")
+            self.record()
+        return root
+
+    def record(self, **changes):
+        """Writes current-build.json for the 1.7.0 APK with `changes`; None leaves a field out."""
+        root = self.root / "bundle"
+        fields = {
+            "apk_file": "builds/GlassOS-1.7.0.apk",
+            "apk_sha256": digest(root / "builds/GlassOS-1.7.0.apk"),
+            "version_code": 11,
+            "version_name": "1.7.0",
+            "package": PACKAGE,
+            "certificate_sha256": CERT,
+            **changes,
+        }
+        atomic_json(root / CURRENT_BUILD, {k: v for k, v in fields.items() if v is not None})
+
+    def updater(self, tv):
+        m = Manager(self.root / "updater", self.root / "bundle")
+        m.device = Mock(return_value=tv)
+        m.backup = Mock(return_value={"backup": "saved.json", "fresh": True})
+        m.inspect = Mock(return_value={"checked": True})
+        return m
+
+    def run_update(self, m):
+        """Runs update() with apksigner and aapt answering for an APK whose contents are "<version> <code>"."""
+
+        def run(args, timeout=60):
+            if args[0] == "apksigner":
+                return "Signer #1 certificate SHA-256 digest: " + CERT
+            self.assertEqual("aapt", args[0])
+            version, code = Path(args[-1]).read_text().split()
+            return (
+                f"package: name='{PACKAGE}' versionCode='{code}' versionName='{version}' "
+                "platformBuildVersionName='14'\nsdkVersion:'22'"
+            )
+
+        messages = []
+        with patch("core.tool", side_effect=lambda which: which), patch("core.run", side_effect=run):
+            return m.update("test", messages.append), messages
+
+    def test_update_prefers_the_current_build(self):
+        self.bundle()
+        tv = UpdateTV("1.6.0", 9)
+        m = self.updater(tv)
+        self.assertEqual({"version": "1.7.0"}, m.snapshot()["build"])
+        result, _ = self.run_update(m)
+        self.assertEqual({"checked": True}, result)
+        self.assertEqual(b"1.7.0 11", tv.files[tv.APK])
+        # The recovery copy is still made first.
+        recovery = next((m.data / "recovery").iterdir())
+        self.assertEqual(b"installed", (recovery / "previous.apk").read_bytes())
+        self.assertEqual(
+            digest(self.root / "bundle/builds/GlassOS-1.7.0.apk"),
+            json.loads((recovery / "record.json").read_text())["target_sha256"],
+        )
+
+    def test_update_needs_no_older_record(self):
+        self.bundle(old=False)
+        tv = UpdateTV("1.6.0", 9)
+        self.run_update(self.updater(tv))
+        self.assertEqual(1, len(tv.installs()))
+
+    def test_update_falls_back_to_the_older_record(self):
+        self.bundle(current=False)
+        tv = UpdateTV("1.4.0", 7)
+        m = self.updater(tv)
+        # This record may have no version name: the page then shows the code.
+        self.assertEqual({"version": "version code 8"}, m.snapshot()["build"])
+        self.run_update(m)
+        self.assertEqual(b"1.5.0 8", tv.files[tv.APK])
+
+    def test_page_state_survives_a_bundle_without_a_build(self):
+        self.assertIsNone(self.m.snapshot()["build"])
+        self.bundle(current=False, old=False)
+        self.refuse_current_build("^No saved GlassOS build can be read from the bundle\\.$")
+
+    def test_a_missing_older_apk_is_named_without_its_path(self):
+        root = self.bundle(current=False)
+        (root / "work-session-2026-10-24/aerial-work/GlassOS-1.5.0.apk").unlink()
+        self.refuse_current_build("^The saved GlassOS APK is missing from the bundle\\.$")
+
+    def refuse_current_build(self, message):
+        """The record is refused before connecting, never replaced by the older one, and the page says the same."""
+        m = self.updater(None)
+        with self.assertRaisesRegex(Error, message) as caught:
+            self.run_update(m)
+        m.device.assert_not_called()
+        self.assertEqual({"error": str(caught.exception)}, m.snapshot()["build"])
+
+    def test_unreadable_current_build_is_an_error_not_a_fallback(self):
+        current = self.bundle() / CURRENT_BUILD
+        for text, message in [
+            (b"", "not valid JSON"),
+            (b"{", "not valid JSON"),
+            (b"[]", "JSON object"),
+            (b"\xff", "cannot be read"),
+        ]:
+            current.write_bytes(text)
+            self.refuse_current_build(message)
+        current.unlink()
+        current.symlink_to(self.root / "gone.json")
+        self.refuse_current_build("link to a missing file")
+        current.unlink()
+        current.mkdir()
+        self.refuse_current_build("cannot be read")
+
+    def test_current_build_fields_are_checked(self):
+        self.bundle()
+        good = json.loads((self.root / "bundle" / CURRENT_BUILD).read_text())
+        self.assertEqual(good, build_record(good))
+        for key, values in {
+            "apk_file": [None, "", 7],
+            "apk_sha256": [None, "", "0" * 63, "g" * 64],
+            "version_code": [None, "11", True, 0, 11.0],
+            "version_name": [None, "", 1.7, "1.7.0\n", "<b>1.7.0</b>"],
+            "package": [None, "io.github.abhishekkaisar.glassos"],
+            "certificate_sha256": [None, "0" * 64],
+        }.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.record(**{key: value})
+                    self.refuse_current_build(f"not valid: check {key}\\.$")
+
+    def test_current_build_apk_stays_inside_the_bundle(self):
+        root = self.bundle()
+        outside = self.root / "outside.apk"
+        outside.write_bytes(b"1.7.0 11")
+        for path in ["../outside.apk", "builds/../../outside.apk", "builds/../builds/GlassOS-1.7.0.apk", str(outside)]:
+            with self.subTest(path=path):
+                self.record(apk_file=path)
+                self.refuse_current_build("check apk_file")
+        (root / "link.apk").symlink_to(outside)
+        (root / "folder").symlink_to(self.root)
+        for path in ["link.apk", "folder/outside.apk", "builds"]:
+            with self.subTest(path=path):
+                self.record(apk_file=path)
+                self.refuse_current_build("inside the bundle")
+        for path in ["builds/gone.apk", "\ud800.apk"]:
+            self.record(apk_file=path)
+            self.refuse_current_build("is missing")
+        # A link that stays inside is fine.
+        (root / "latest.apk").symlink_to(root / "builds/GlassOS-1.7.0.apk")
+        self.record(apk_file="latest.apk")
+        tv = UpdateTV("1.6.0", 9)
+        self.run_update(self.updater(tv))
+        self.assertEqual(b"1.7.0 11", tv.files[tv.APK])
+
+    def test_update_refuses_an_apk_that_is_not_the_recorded_version(self):
+        root = self.bundle()
+        for changes in [{"version_code": 12}, {"version_name": "1.7.1"}]:
+            with self.subTest(changes=changes):
+                self.record(**changes)
+                m = self.updater(None)
+                with self.assertRaisesRegex(Error, "does not match its build record"):
+                    self.run_update(m)
+                m.device.assert_not_called()
+        # The older record's code is held to the same.
+        (root / CURRENT_BUILD).unlink()
+        old = root / "work-session-2026-10-24/aerial-work/active-build.json"
+        atomic_json(old, {**json.loads(old.read_text()), "version_code": 9})
+        with self.assertRaisesRegex(Error, "does not match its build record"):
+            self.run_update(self.updater(None))
+
+    def test_update_does_nothing_when_the_tv_has_that_version(self):
+        self.bundle()
+        tv = UpdateTV("1.7.0", 11)
+        m = self.updater(tv)
+        result, messages = self.run_update(m)
+        self.assertEqual({"version": "1.7.0", "updated": False}, result)
+        self.assertEqual(["This TV already has GlassOS 1.7.0. Nothing was changed."], messages)
+        self.assertEqual(b"installed", tv.files[tv.APK])
+        self.assertEqual([], [c for c in tv.commands if c[0] not in ("pm", "dumpsys")])
+        self.assertEqual([], list((m.data / "recovery").iterdir()))
+        m.backup.assert_not_called()
+
+    def test_update_replaces_a_development_build_with_the_same_code(self):
+        self.bundle()
+        tv = UpdateTV("1.7.0-dev1", 11)
+        self.run_update(self.updater(tv))
+        self.assertEqual(1, len(tv.installs()))
+
+    def test_update_names_both_versions_when_the_tv_is_newer(self):
+        self.bundle()
+        tv = UpdateTV("1.8.0", 12)
+        m = self.updater(tv)
+        with self.assertRaisesRegex(Error, r"1\.8\.0 .*newer than the saved build, 1\.7\.0 "):
+            self.run_update(m)
+        self.assertEqual([], tv.installs())
+        self.assertEqual([], list((m.data / "recovery").iterdir()))
+
+    def test_update_stops_when_the_tv_version_cannot_be_read(self):
+        self.bundle()
+        tv = UpdateTV("1.8.0", "")
+        m = self.updater(tv)
+        with self.assertRaisesRegex(Error, "Could not read the GlassOS version"):
+            self.run_update(m)
+        self.assertEqual([], tv.installs())
+        self.assertEqual([], list((m.data / "recovery").iterdir()))
+
+    def test_update_does_not_install_an_apk_that_changed_after_the_checks(self):
+        root = self.bundle()
+        tv = UpdateTV("1.6.0", 9)
+        m = self.updater(tv)
+        m.backup.side_effect = lambda *_: (root / "builds/GlassOS-1.7.0.apk").write_bytes(b"1.7.1 12")
+        with self.assertRaisesRegex(Error, "changed during the update"):
+            self.run_update(m)
+        self.assertEqual([], tv.installs())
 
     def test_portable_public_state_omits_media_paths(self):
         self.scene()
