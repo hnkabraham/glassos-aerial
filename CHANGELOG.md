@@ -6,6 +6,15 @@
   Scenery, Screen Mirroring and Next Scene buttons in it. This fork's Reduce transparency stays, since both projects had
   one. An app's image from GlassOS Manager comes before one in Pictures/Glass/icons, and **Custom app images** turns off
   both. Backups accept the two new TMDB sources.
+- **Reliability:** a clip that fails to play is tried again after a minute, then after longer waits of up to 10 minutes,
+  instead of being hidden until GlassOS restarts (choosing it in Scenery tries it at once). GlassOS gives image memory
+  back when the TV runs low and when no home is on screen, and keeps fewer folder images and glows. Pressing Home in
+  Settings or Control Center, also while one is closing, leaves the focus on the top row. App Lock and the Home watcher
+  keep working when the TV's clock moves backward. A failed Top Shelf refresh no longer ends the launcher, and slides
+  that cannot load are skipped for a while instead of retried without pause.
+- **GlassOS Manager:** **Update GlassOS** installs the build that `current-build.json` in the bundle names and shows its
+  version (it was fixed to 1.5.0). It changes nothing when the TV has that version already or a newer one, stops when
+  the TV's version cannot be read, and checks the APK once more right before installing.
 - **Now Playing over the scenery:** while a media app plays (music, a podcast, Screen Mirroring's audio), a glass
   capsule beside the user pill shows its cover, title and artist, as on tvOS; in cinema mode and the screensaver a
   card shows them in a corner clear of the clock and the scene name (bottom left, or top right while the name has
