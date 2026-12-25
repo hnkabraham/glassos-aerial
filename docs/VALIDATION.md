@@ -1,3 +1,45 @@
+# Reliability and Screen Mirroring fixes (unreleased, 1.7.0-aerial.dev2)
+
+Validated on December 25, 2026 on the Android TV API 31 emulator (ARM64, 1920 × 1080), debug build, with generated clips
+and a simulated phone. "Before" is the 1.7.0-aerial.dev1 debug build on the same emulator. **Nothing here has run on a
+Fire TV, and no real iPhone, iPad or Mac has been tried.**
+
+## Automated checks
+
+**185 app and 61 receiver JVM tests, 119 manager tests and 3 probe tests passed**; lint reported **0 errors** and now
+fails the build if there is one. `tools/airplay/hosttest/run.sh` passed **113 of 113** cases with AddressSanitizer and
+UndefinedBehaviorSanitizer on a Mac (Apple clang); the library before these fixes passed 20 of the first 74. CI runs the
+same cases on Ubuntu.
+
+## Launcher
+
+| Check | Before | After |
+| --- | --- | --- |
+| Home pressed in Settings, and Back then Home | the focus left the top row, 3 of 3 | it stays, 3 of 3 |
+| App Lock after the clock moves back an hour | the locked app opened without a code | the lock screen shows |
+| A clip that fails to play, repaired while GlassOS runs | not run (hidden until a restart, by the code) | skipped, then tried again and played 60 s later, in the same process |
+| Sleep timer, then a restart of the device | not run (counts down but never fires, by the code) | the tile shows no timer; set it again |
+| Low-memory warning | not run | no crash; the clips were too small to measure what is given back on a TV |
+
+## Screen Mirroring
+
+The simulated phone is the one in `tools/airplay/hosttest/sender.py`, sent to the app over `adb forward`.
+
+| Check | Result |
+| --- | --- |
+| Picture goes still after 7 and after 40 frames | the last frame shows (6 and 39, counted from 0); before, the one ahead of it stayed (5 and 38) |
+| Require PIN on, a device that never pairs | only `GET /info` answers; SETUP, fp-setup, RECORD, TEARDOWN, SET_PARAMETER and /play get 470 |
+| Wrong code, then the right one | refused with 470, then it pairs and mirrors |
+| 24 unpaired requests, 18 malformed ones and 6 stalled connections during a mirror session | the picture went on, a new client was answered in 0.01 s, same process |
+| Turned off with a phone and those connections attached | stopped in 1.3 s, same process |
+| Phone leaves, or mirroring is turned off, at volume 0 | the TV's volume comes back (0, then 3 as before) |
+| Three clips one after the other through the debug feed, one upright | every frame fed was decoded; the first session drew one fewer, the others all; each ended in about 1 s |
+
+Not covered: the phone's clock (the emulator does not carry its UDP packets; the host test does), sound quality, H.265 on
+a real decoder, and how real senders take the new refusals.
+
+---
+
 # GlassOS Aerial 1.7 (unreleased) validation
 
 Validated on October 28 and 29, 2026 on the Android TV API 31 emulator (ARM64, 1920 × 1080), debug build, on branch
