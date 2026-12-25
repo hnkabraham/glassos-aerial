@@ -15,7 +15,7 @@ import io.github.abhishekkaisar.glassos.airplay.audio.TrackInfo
  * [clock] is a monotonic millisecond clock (SystemClock.elapsedRealtime in the service).
  */
 internal class Session(private val clock: () -> Long) {
-    /** Open sender connections (every TCP connection counts, as in UxPlay's conn_init). */
+    /** Open sender connections. GlassOS: one counts from its first request on, or once it gave the PIN if there is one. */
     var connections = 0
     /** A mirror stream is running (mirror_video_running), reported before its first frame. */
     var mirrorRunning = false

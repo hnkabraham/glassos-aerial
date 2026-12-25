@@ -518,14 +518,14 @@ class Sender:
         return self.plist("SETUP", "rtsp://127.0.0.1/1234567890",
                           {"streams": [{"type": 110, "streamConnectionID": self.stream_id, "latencyMs": 90}]})
 
-    def open_mirror(self, what="the mirror SETUP"):
-        """The mirror stream's SETUP and its data connection."""
+    def open_mirror(self, what="the mirror SETUP", source="127.0.0.1"):
+        """The mirror stream's SETUP and its data connection, from this address of this computer."""
         answer = self.setup_mirror()
         port = stream_port(answer)
         if not port:
             raise Problem("wrong", f"{what} was answered with {answer} and no data port")
         try:
-            return MirrorStream(port, self.audio_key, self.stream_id)
+            return MirrorStream(port, self.audio_key, self.stream_id, source)
         except OSError as e:
             raise Problem("wrong", f"{what} named a data port that does not take a connection ({e})") from None
 
@@ -574,9 +574,9 @@ def with_start_codes(*nals):
 
 
 class MirrorStream:
-    def __init__(self, port, audio_key, stream_id):
+    def __init__(self, port, audio_key, stream_id, source="127.0.0.1"):
         self.port = port
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5, source_address=(source, 0))
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.time = 1 << 40
         key = audio_key or bytes(16)

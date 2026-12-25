@@ -371,7 +371,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
             (if (overlay) "" else ", no Display over other apps") + "): the session goes on without it")
     }
 
-    private fun dismissPin() {
+    fun dismissPin() {
         if (session.pin == null) return
         clearPin()
         pushStatus()
@@ -533,6 +533,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         // hears STOPPED or STARTING, and the native stop below may take a second. Waits for a frame being decoded.
         videoRenderer.stopSession()
         main.removeCallbacks(openCheck)
+        main.removeCallbacks(pinExpires)
         userHid = false
         // A sender at volume 0: the TV gets its own volume back below, so the sound ends first.
         if (serverPreZeroIdx > 0) audioRenderer.stop()
@@ -809,6 +810,9 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
             pushStatus()
             updateNotification()
         }
+        // The device that asked may be gone, or never enter it.
+        main.removeCallbacks(pinExpires)
+        main.postDelayed(pinExpires, PIN_SHOWN_MS)
         // The PIN is only on the TV: the screen comes up for it even after Back hid the session.
         userHid = false
         openScreen(Trigger.PIN)
@@ -886,7 +890,10 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         updateNotification()
     }
 
+    private val pinExpires = Runnable { dismissPin() }
+
     private fun clearPin() {
+        main.removeCallbacks(pinExpires)
         if (session.pin == null) return
         session.pin = null
         updateNotification()
@@ -1174,6 +1181,8 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         private const val FALLBACK_MAC = "fallback_mac_address"
         private const val RESTART_DEBOUNCE_MS = 500L
         private const val EXIT_DELAY_MS = 300L
+        /** How long a code shows that nobody enters. Asking again shows it again. */
+        private const val PIN_SHOWN_MS = 180_000L
         /** How long a started receiver screen may take to report itself visible before it counts as refused. */
         private const val OPEN_CHECK_MS = 2_000L
         private const val CLIENT_VOL_EPS = 0.033f

@@ -508,6 +508,19 @@ httpd_remove_known_connections(httpd_t *httpd) {
     MUTEX_UNLOCK(httpd->run_mutex);
 }
 
+/* GlassOS: removes what httpd_remove_known_connections marked, now and not in the next round of httpd_thread: a client
+ * may send the requests that start its streams together with the one that takes over, and the end of the old streams
+ * must not come after their start. Only for the callbacks of httpd_thread. */
+void
+httpd_remove_marked_connections(httpd_t *httpd) {
+    for (int i = 0; i < httpd->max_connections; i++) {
+        http_connection_t *connection = &httpd->connections[i];
+        if (connection->connected && httpd_is_removal_requested(httpd, connection)) {
+            httpd_remove_connection(httpd, connection, 0);
+        }
+    }
+}
+
 void
 httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type) {
     MUTEX_LOCK(httpd->run_mutex);

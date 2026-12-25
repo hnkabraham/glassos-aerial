@@ -54,6 +54,12 @@
 /* GlassOS: after so long without a packet the sender may have changed its address; its answers come every 3 s */
 #define RAOP_SENDER_SILENT_NSECS 4000000000ull
 
+#ifdef __APPLE__
+#define RAOP_NTP_WAIT_CLOCK CLOCK_REALTIME
+#else
+#define RAOP_NTP_WAIT_CLOCK CLOCK_MONOTONIC
+#endif
+
 typedef struct raop_ntp_data_s {
     uint64_t time; // The local wall clock time at time of ntp packet arrival
     uint64_t dispersion;
@@ -203,7 +209,15 @@ raop_ntp_t *raop_ntp_init(logger_t *logger, raop_callbacks_t *callbacks, const c
 
     MUTEX_CREATE(raop_ntp->run_mutex);
     MUTEX_CREATE(raop_ntp->wait_mutex);
-    COND_CREATE(raop_ntp->wait_cond);
+    /* GlassOS: the wait between two questions goes by the steady clock where that can be chosen (not on macOS): by the
+     * other one it lasted an hour longer when the clock was set back an hour */
+    pthread_condattr_t steady;
+    pthread_condattr_init(&steady);
+#ifndef __APPLE__
+    pthread_condattr_setclock(&steady, RAOP_NTP_WAIT_CLOCK);
+#endif
+    pthread_cond_init(&raop_ntp->wait_cond, &steady);
+    pthread_condattr_destroy(&steady);
     MUTEX_CREATE(raop_ntp->sync_params_mutex);
     return raop_ntp;
 }
@@ -228,22 +242,37 @@ raop_ntp_destroy(raop_ntp_t *raop_ntp)
 bool
 raop_ntp_is_sender(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from, uint64_t *heard)
 {
-    const struct sockaddr_storage *remote = &raop_ntp->remote_saddr;
-    uint64_t now = raop_ntp_get_local_time();
-    bool same = false;
-
-    if (from->ss_family == AF_INET && remote->ss_family == AF_INET) {
-        same = !memcmp(&((const struct sockaddr_in *) from)->sin_addr,
-                       &((const struct sockaddr_in *) remote)->sin_addr, sizeof(struct in_addr));
-    } else if (from->ss_family == AF_INET6 && remote->ss_family == AF_INET6) {
-        same = !memcmp(&((const struct sockaddr_in6 *) from)->sin6_addr,
-                       &((const struct sockaddr_in6 *) remote)->sin6_addr, sizeof(struct in6_addr));
-    }
-    if (same) {
+    uint64_t now = raop_ntp_get_steady_time();
+    if (raop_ntp_is_sender_address(raop_ntp, from)) {
         *heard = now;
         return true;
     }
     return now - *heard > RAOP_SENDER_SILENT_NSECS;
+}
+
+/* GlassOS: whether this is the address of the sender's RTSP connection (the port is another one) */
+bool
+raop_ntp_is_sender_address(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from)
+{
+    const struct sockaddr_storage *remote = &raop_ntp->remote_saddr;
+    if (from->ss_family == AF_INET && remote->ss_family == AF_INET) {
+        return !memcmp(&((const struct sockaddr_in *) from)->sin_addr,
+                       &((const struct sockaddr_in *) remote)->sin_addr, sizeof(struct in_addr));
+    } else if (from->ss_family == AF_INET6 && remote->ss_family == AF_INET6) {
+        return !memcmp(&((const struct sockaddr_in6 *) from)->sin6_addr,
+                       &((const struct sockaddr_in6 *) remote)->sin6_addr, sizeof(struct in6_addr));
+    }
+    return false;
+}
+
+/* GlassOS: nanoseconds that no change of the clock moves, for how long something took; the time of the streams is
+ * raop_ntp_get_local_time */
+uint64_t
+raop_ntp_get_steady_time(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t) now.tv_sec * SECOND_IN_NSECS + (uint64_t) now.tv_nsec;
 }
 
 unsigned short raop_ntp_get_port(raop_ntp_t *raop_ntp) {
@@ -339,6 +368,7 @@ raop_ntp_thread(void *arg)
 
         // Send request
         uint64_t send_time = raop_ntp_get_local_time();
+        uint64_t asked = raop_ntp_get_steady_time();
         byteutils_put_ntp_timestamp(request, 24, send_time);
         if (recv_time) {
             byteutils_put_long_be(request, 8, client_ref_time);
@@ -368,7 +398,7 @@ raop_ntp_thread(void *arg)
                 answered = (response_len >= (int) sizeof(request) &&
                             raop_ntp_is_sender(raop_ntp, &saddr, &sender_heard));
             } while (!answered && response_len >= 0 && raop_ntp_is_running(raop_ntp) &&
-                     raop_ntp_get_local_time() - send_time < RAOP_NTP_ANSWER_NSECS);
+                     raop_ntp_get_steady_time() - asked < RAOP_NTP_ANSWER_NSECS);
             if (!answered) {
                 char time[30];
                 ntp_timestamp_to_time(send_time, time, sizeof(time));
@@ -437,7 +467,7 @@ raop_ntp_thread(void *arg)
         // Sleep for 3 seconds
         struct timespec wait_time;
         MUTEX_LOCK(raop_ntp->wait_mutex);
-        clock_gettime(CLOCK_REALTIME, &wait_time);
+        clock_gettime(RAOP_NTP_WAIT_CLOCK, &wait_time);
         wait_time.tv_sec += 3;
         /* GlassOS: raop_ntp_stop clears running, then signals with wait_mutex held. A signal from before this wait is
          * lost, so do not wait when running is cleared already. */

@@ -38,12 +38,16 @@ object ReceiverScreen {
 
     fun content(s: AirPlayStatus): Content = when {
         s.state != State.RUNNING -> Content.OFF
-        s.pin != null -> Content.PIN
+        // Any device can ask for the code, so it never takes a picture's place: see [codeOverVideo].
         s.mode == Mode.MIRROR || s.mode == Mode.VIDEO -> Content.VIDEO
+        s.pin != null -> Content.PIN
         s.mode == Mode.AUDIO -> Content.NOW_PLAYING
         s.connections > 0 -> Content.CONNECTING
         else -> Content.READY
     }
+
+    /** The code shows on a card in the corner of the picture. */
+    fun codeOverVideo(s: AirPlayStatus): Boolean = content(s) == Content.VIDEO && s.pin != null
 
     /**
      * A PIN, a mirrored screen, a video, or music with its track known: what the screen shows a session for. A sender
@@ -77,7 +81,7 @@ object ReceiverScreen {
         Content.OFF -> if (s.state == State.STARTING) "Starting…" else "Screen Mirroring is off"
         Content.READY -> "Ready as “${s.name}”"
         Content.CONNECTING -> "Connecting…"
-        Content.PIN -> "Enter this code on your iPhone, iPad or Mac"
+        Content.PIN -> CODE_LINE
         Content.VIDEO -> "Mirroring"
         Content.NOW_PLAYING -> "Playing"
     }
@@ -87,8 +91,12 @@ object ReceiverScreen {
         Content.OFF -> ""
         Content.READY -> "On your iPhone, iPad or Mac, open Screen Mirroring and choose “${s.name}”."
         Content.CONNECTING -> "Back returns to GlassOS."
-        Content.PIN -> "Back closes the code."
+        Content.PIN -> CODE_HINT
         Content.VIDEO -> "Back hides this screen. Mirroring goes on."
         Content.NOW_PLAYING -> "Back returns to GlassOS. The music goes on."
     }
+
+    /** The code's own two lines, also over a picture. */
+    const val CODE_LINE = "Enter this code on your iPhone, iPad or Mac"
+    const val CODE_HINT = "Back closes the code."
 }

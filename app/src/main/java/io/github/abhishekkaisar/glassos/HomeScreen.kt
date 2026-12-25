@@ -1516,19 +1516,19 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         updateHeroRunning()
     }
 
-    fun onControlCenterClosed(returnTo: View?) {
+    /** [hadFocus]: the panel held the focus until now. Home pressed as it closed has moved it, and it stays there. */
+    fun onControlCenterClosed(returnTo: View?, hadFocus: Boolean) {
         blockHome(false)
-        // A tile has focus already when Home was pressed as the panel closed: it stays there.
-        if (!settings.isOpen && !editMode && focused() !is TileView) {
+        if (!settings.isOpen && !editMode && (hadFocus || focused() == null)) {
             if (returnTo != null && returnTo.isAttachedToWindow && returnTo.parent != null) returnTo.requestFocus() else focusDock()
         }
         updateHeroRunning()
     }
 
-    fun onSettingsClosed() {
+    /** Back to the pill, unless Home moved the focus meanwhile ([hadFocus] as in [onControlCenterClosed]). */
+    fun onSettingsClosed(hadFocus: Boolean) {
         blockHome(false)
-        // Back to the pill, unless Home was pressed meanwhile: then focus is on the top row and stays there.
-        if (!editMode && focused() !is TileView) gear.requestFocus()
+        if (!editMode && (hadFocus || focused() == null)) gear.requestFocus()
         updateHeroRunning()
     }
 

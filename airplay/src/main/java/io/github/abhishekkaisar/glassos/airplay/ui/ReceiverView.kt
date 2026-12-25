@@ -117,14 +117,23 @@ internal class ReceiverView(ctx: Context, private val host: Host) : FrameLayout(
         }
         video.visibility = if (content == Content.VIDEO) View.VISIBLE else View.INVISIBLE
 
+        val overVideo = ReceiverScreen.codeOverVideo(s)
         title.setText(R.string.mirroring_title)
-        line.text = ReceiverScreen.statusLine(s)
-        hint.text = ReceiverScreen.hint(s)
+        line.text = if (overVideo) ReceiverScreen.CODE_LINE else ReceiverScreen.statusLine(s)
+        hint.text = if (overVideo) ReceiverScreen.CODE_HINT else ReceiverScreen.hint(s)
         hint.visibility = if (hint.text.isEmpty()) View.GONE else View.VISIBLE
-        pin.visibility = if (content == Content.PIN) View.VISIBLE else View.GONE
+        pin.visibility = if (content == Content.PIN || overVideo) View.VISIBLE else View.GONE
         // The PIN goes only to the screen: never into a log or a description.
         pin.text = s.pin ?: ""
-        panel.visibility = if (content == Content.VIDEO || content == Content.NOW_PLAYING) View.GONE else View.VISIBLE
+        panel.visibility = if ((content == Content.VIDEO && !overVideo) || content == Content.NOW_PLAYING) View.GONE else View.VISIBLE
+        val place = panel.layoutParams as LayoutParams
+        val gravity = if (overVideo) Gravity.TOP or Gravity.END else Gravity.CENTER
+        if (place.gravity != gravity) {
+            place.gravity = gravity
+            val m = if (overVideo) dpi(40f) else 0
+            place.setMargins(m, m, m, m)
+            panel.layoutParams = place
+        }
 
         playing.visibility = if (content == Content.NOW_PLAYING) View.VISIBLE else View.GONE
         if (content == Content.NOW_PLAYING) {

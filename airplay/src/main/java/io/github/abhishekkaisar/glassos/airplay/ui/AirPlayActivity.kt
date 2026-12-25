@@ -150,9 +150,16 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
 
     // ---------- Keys ----------
 
-    /** Back hides the screen; a mirrored screen goes on decoding without it, and SHOW brings it back. */
+    /**
+     * Back hides the screen; a mirrored screen goes on decoding without it, and SHOW brings it back. A code over the
+     * picture goes first, alone.
+     */
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
+        if (last?.let { ReceiverScreen.codeOverVideo(it) } == true) {
+            service?.dismissPin()
+            return
+        }
         service?.hide()
         finish()
     }

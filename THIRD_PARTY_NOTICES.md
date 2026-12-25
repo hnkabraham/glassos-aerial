@@ -37,7 +37,7 @@ build outputs, signing or device keys, bug reports or `local.properties`.
 | Component | Version used | Licence (SPDX) | In the APK as |
 |---|---|---|---|
 | android-airplay-server (jqssun and contributors) | v0.0.36, `a46cca0` (2026-10-19) | GPL-3.0-only | JNI bridge and native audio engine in `libairplay_native.so`; Kotlin JNI bridge classes and receiver (service, renderers, discovery, audio helpers) |
-| UxPlay `lib/` (FDH2/UxPlay) | `df67c21` (2026-09-04, 1.73.7 preparation) + patches 0001–0019 | LGPL-2.1-or-later (most files), GPL-3.0-or-later (`crypto.c/.h`), MIT (`srp.c/.h`) | `libairplay_native.so` |
+| UxPlay `lib/` (FDH2/UxPlay) | `df67c21` (2026-09-04, 1.73.7 preparation) + patches 0001–0020 | LGPL-2.1-or-later (most files), GPL-3.0-or-later (`crypto.c/.h`), MIT (`srp.c/.h`) | `libairplay_native.so` |
 | playfair (EstebanKubata) | as vendored in UxPlay `lib/playfair/` | GPL-3.0 | `libairplay_native.so` |
 | llhttp (Fedor Indutny) | 9.3.0, as vendored in UxPlay `lib/llhttp/` | MIT | `libairplay_native.so` |
 | libplist (libimobiledevice) | `f41b1ea` (2026-03-30; 2.7.0 + 55 commits) | LGPL-2.1-or-later; `jsmn` and `time64` are MIT | `libairplay_native.so` |
@@ -110,6 +110,7 @@ result:
 | 0017-stream-thread-start-and-stop | `raop_ntp.c`, `raop_rtp.c`, `raop_rtp_mirror.c` | GlassOS Aerial, 2026-12-25 |
 | 0018-check-audio-and-clock-packets | `byteutils.c`, `raop_buffer.c/.h`, `raop_ntp.c/.h`, `raop_rtp.c` | GlassOS Aerial, 2026-12-25 |
 | 0019-limit-streams-per-setup | `raop_handlers.h` | GlassOS Aerial, 2026-12-25 |
+| 0020-streams-belong-to-their-sender | `httpd.c/.h`, `mirror_buffer.c`, `raop.c`, `raop_ntp.c/.h`, `raop_rtp_mirror.c` | GlassOS Aerial, 2026-12-25 |
 
 ### playfair
 

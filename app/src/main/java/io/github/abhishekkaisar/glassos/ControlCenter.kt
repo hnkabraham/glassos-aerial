@@ -490,6 +490,9 @@ class ControlCenter(private val home: HomeScreen) : FrameLayout(home.ctx) {
         if (isOpen) return
         isOpen = true
         returnFocus = from
+        // Still closing: its end would hide the panel again.
+        dim.animate().cancel()
+        panel.animate().cancel()
         updateClock()
         buildTabs()
         showTab(Tab.CONTROLS)
@@ -524,10 +527,11 @@ class ControlCenter(private val home: HomeScreen) : FrameLayout(home.ctx) {
         unwatchSession()
         unwatchMirror()
         val done = {
+            val hadFocus = hasFocus()
             visibility = View.GONE
             body.removeAllViews()
             playing = null; timerButton = null; timerOff = null; dndButton = null
-            home.onControlCenterClosed(returnFocus)
+            home.onControlCenterClosed(returnFocus, hadFocus)
             returnFocus = null
             after?.invoke()
         }

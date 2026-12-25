@@ -40,6 +40,8 @@ unsigned short raop_ntp_get_port(raop_ntp_t *raop_ntp);
 void raop_ntp_destroy(raop_ntp_t *raop_rtp);
 
 bool raop_ntp_is_sender(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from, uint64_t *heard);
+bool raop_ntp_is_sender_address(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from);
+uint64_t raop_ntp_get_steady_time(void);
 
 uint64_t raop_ntp_timestamp_to_nano_seconds(uint64_t ntp_timestamp, bool account_for_epoch_diff);
 uint64_t raop_remote_timestamp_to_nano_seconds(raop_ntp_t *raop_ntp, uint64_t timestamp);

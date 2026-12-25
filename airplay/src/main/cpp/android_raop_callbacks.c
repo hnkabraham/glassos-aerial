@@ -210,7 +210,8 @@ static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data
 
 static void _conn_init(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    /* fires for every connection including the player's own hls fetches: clear only a stale sentinel */
+    /* fires for every connection that counts as a sender (GlassOS: UxPlay patch 0020), the player's own hls fetches
+       too: clear only a stale sentinel */
     pthread_mutex_lock(&ctx->playback_info_lock);
     if (ctx->playback_duration == -1.0) {
         ctx->playback_position = 0.0;

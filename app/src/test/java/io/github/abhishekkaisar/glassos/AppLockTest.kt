@@ -129,18 +129,36 @@ class AppLockTest {
     @Test fun anotherAppLocksItAgainAfterTheClockWentBack() {
         val s = LockSession()
         s.unlock(yt, 3_600_000L)
-        // The clock steps back an hour less a second: events are now older than the unlock.
-        s.clockAt(1000L)
+        // The clock steps back an hour less a second: events are now older than the unlock. The poll looks back 120 ms.
+        s.clockAt(s.at, 1000L, 880L)
         assertFalse("the app in front stays open", s.front(yt, 1050L, setOf(yt)))
         assertFalse(s.front(netflix, 1100L, setOf(yt)))
         assertNull(s.pkg)
         assertTrue(s.front(yt, 1200L, setOf(yt)))
     }
 
+    @Test fun anAppOpenedBetweenTheStepAndThePollLocksItAgain() {
+        val s = LockSession()
+        s.unlock(yt, 3_600_000L)
+        s.clockAt(s.at, 1000L, 880L)
+        assertFalse(s.front(netflix, 950L, setOf(yt)))
+        assertNull(s.pkg)
+        assertTrue(s.front(yt, 990L, setOf(yt)))
+    }
+
+    @Test fun anUnlockWhileThePollReadsTheClockStays() {
+        val s = LockSession()
+        val seen = s.at
+        s.unlock(yt, 1005L)
+        s.clockAt(seen, 1000L, 100L)
+        assertFalse("the home that asked for the code", s.front("com.wolf.tn", 900L, setOf(yt)))
+        assertEquals(yt, s.pkg)
+    }
+
     @Test fun aClockThatRunsOnDoesNotMoveTheUnlock() {
         val s = LockSession()
         s.unlock(yt, 1000L)
-        s.clockAt(5000L)
+        s.clockAt(s.at, 5000L, 4880L)
         assertFalse(s.front("com.wolf.tn", 900L, setOf(yt)))
         assertEquals(yt, s.pkg)
     }

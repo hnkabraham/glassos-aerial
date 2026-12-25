@@ -112,10 +112,12 @@ class VideoPipeline {
         }
     }
 
-    fun setVideoSize(w: Int, h: Int) {
+    // GlassOS: under the lock, the gl thread may be releasing the SurfaceTexture
+    fun setVideoSize(w: Int, h: Int) = synchronized(lock) {
         videoW = w
         videoH = h
         surfaceTexture?.setDefaultBufferSize(w, h)
+        Unit
     }
 
     fun release() {
@@ -129,9 +131,10 @@ class VideoPipeline {
     }
 
     private fun _loop() {
-        try {
+        val input = try {
             egl = EglCore()
             _initGl()
+            Surface(surfaceTexture)
         } catch (e: Throwable) {
             // GlassOS: Throwable, as a thread that cannot start is an OutOfMemoryError
             Log.e(TAG, "GL init failed", e)
@@ -141,7 +144,7 @@ class VideoPipeline {
         }
         Matrix.setIdentityM(texMatrix, 0)
         synchronized(lock) {
-            inputSurface = Surface(surfaceTexture)
+            inputSurface = input
             lock.notifyAll()
         }
         var refused = 0
@@ -259,12 +262,14 @@ class VideoPipeline {
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         val frames = HandlerThread("VideoFrames", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
         frameThread = frames
-        surfaceTexture = SurfaceTexture(oesTex).also {
-            if (videoW > 0 && videoH > 0) it.setDefaultBufferSize(videoW, videoH)
-            it.setOnFrameAvailableListener({
-                synchronized(lock) { framesPending++; lock.notifyAll() }
-            }, Handler(frames.looper))
+        val st = SurfaceTexture(oesTex)
+        synchronized(lock) {
+            surfaceTexture = st
+            if (videoW > 0 && videoH > 0) st.setDefaultBufferSize(videoW, videoH)
         }
+        st.setOnFrameAvailableListener({
+            synchronized(lock) { framesPending++; lock.notifyAll() }
+        }, Handler(frames.looper))
     }
 
     private fun _buildProgram(): Int {
@@ -295,8 +300,10 @@ class VideoPipeline {
         frameThread?.let { it.quit(); it.join() }
         frameThread = null
         hasFrame = false
-        surfaceTexture?.release()
-        surfaceTexture = null
+        synchronized(lock) {
+            surfaceTexture?.release()
+            surfaceTexture = null
+        }
         inputSurface?.release()
         inputSurface = null
         egl?.let {

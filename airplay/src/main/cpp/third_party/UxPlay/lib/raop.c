@@ -128,6 +128,7 @@ struct raop_conn_s {
     char *client_session_id;
     bool authenticated;
     bool have_active_remote;
+    bool counted;    /* GlassOS: conn_init was called for it, see count_as_sender */
     /* GlassOS: how far pair-setup-pin got on this connection: 0 not started, 1 user created, 2 proof accepted */
     unsigned char pin_step;
     /* GlassOS: raop->pin_renewals when pair-setup-pin began here */
@@ -202,12 +203,22 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     conn->authenticated = false;
 
     conn->have_active_remote = false;
-    
-    if (raop->callbacks.conn_init) {
-        raop->callbacks.conn_init(raop->callbacks.cls);
-    }
 
     return conn;
+}
+
+/* GlassOS: conn_init tells the app that a sender is there. It was called for every connection, so one that only asked
+ * for /info, or never gave the PIN, kept the app from seeing that the last sender had left. Now it is called once the
+ * connection has a type, which takes the PIN if there is one. */
+static void
+count_as_sender(raop_conn_t *conn) {
+    raop_t *raop = conn->raop;
+    if (!conn->counted) {
+        conn->counted = true;
+        if (raop->callbacks.conn_init) {
+            raop->callbacks.conn_init(raop->callbacks.cls);
+        }
+    }
 }
 
 /* GlassOS: logs a binary plist as text, without its data; this was in two places, and took for granted that the plist
@@ -359,6 +370,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                     if (authorized) {
                         logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);
                         httpd_remove_known_connections(raop->httpd);
+                        httpd_remove_marked_connections(raop->httpd);
                         if (raop->callbacks.video_reset) {
                             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
                         }
@@ -373,6 +385,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
                 httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
                 conn->connection_type = CONNECTION_TYPE_RAOP;
+                count_as_sender(conn);
             }
         } else if (!authorized) {
             /* GlassOS: a request that needs no PIN: left unclassified */
@@ -386,6 +399,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             memcpy(conn->client_session_id, client_session_id, strlen(client_session_id));
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
             conn->connection_type = CONNECTION_TYPE_AIRPLAY;
+            count_as_sender(conn);
             /* airplay video has been requested: shut down any running RAOP udp services */
             raop_conn_t *raop_conn = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
             if (raop_conn) {
@@ -414,6 +428,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type HLS", ptr);            
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_HLS);
             conn->connection_type = CONNECTION_TYPE_HLS;
+            count_as_sender(conn);
         } else {
             logger_log(raop->logger, LOGGER_WARNING, "connection from unknown connection type");
         }	  
@@ -623,7 +638,7 @@ conn_destroy(void *ptr) {
         }
     }
 
-    if (raop->callbacks.conn_destroy) {
+    if (conn->counted && raop->callbacks.conn_destroy) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
     }
 

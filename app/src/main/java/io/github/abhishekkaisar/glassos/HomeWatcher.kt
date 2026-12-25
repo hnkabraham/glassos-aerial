@@ -15,6 +15,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Brings Glass back when the TV's own home screen comes to the front: Amazon's on Fire TV, or the stock Google TV /
@@ -93,10 +94,14 @@ class HomeWatcher : Service() {
     }
 
     private fun check() {
+        val chose = choseAmazonAt.get()
+        val shown = HomeOverlay.shownWall.get()
         val now = System.currentTimeMillis()
         lastTs = UsagePoll.newAfter(lastTs, now, pollMs)
-        // Later than now only when the clock went back: Glass in front would not end the visit until it caught up.
-        if (choseAmazonAt > now) choseAmazonAt = now
+        // The clock went back: until it caught up, Glass in front would not end the visit, nor an app the overlay.
+        UsagePoll.pullBack(choseAmazonAt, chose, now, lastTs)
+        UsagePoll.pullBack(HomeOverlay.shownWall, shown, now, lastTs)
+        if (UsagePoll.isAhead(settingsTrampolineAt, now + UsagePoll.AHEAD_MS)) settingsTrampolineAt = 0L
         // A short window: back 300 ms so an event written just after the previous poll is not missed; seen ones are skipped.
         val ev = usm.queryEvents(lastTs - 300, now + UsagePoll.AHEAD_MS)
         val e = UsageEvents.Event()
@@ -114,10 +119,10 @@ class HomeWatcher : Service() {
                 else "$pkg/$cls" in homes || (pkg in Platform.ANDROID_TV_HOMES && cls.endsWith("MainActivity"))
             // Glass or any Fire TV Settings screen in front ends a visit to Amazon's home the user chose from Glass:
             // the only exception is staying on that home itself.
-            if ((pkg == packageName || isFireSettings(pkg, cls)) && e.timeStamp > choseAmazonAt) userChoseAmazon = false
+            if ((pkg == packageName || isFireSettings(pkg, cls)) && e.timeStamp > choseAmazonAt.get()) userChoseAmazon = false
             if (isSettingsTrampoline(pkg, cls)) settingsTrampolineAt = e.timeStamp
             // Any other app in front ends the overlay (opened from it, or by a remote shortcut button).
-            if (!isHome && pkg != packageName && e.timeStamp >= HomeOverlay.shownWall) main.post { HomeOverlay.otherAppInFront(pkg) }
+            if (!isHome && pkg != packageName && e.timeStamp >= HomeOverlay.shownWall.get()) main.post { HomeOverlay.otherAppInFront(pkg) }
             if (isHome) WLog.i("home event at ${e.timeStamp}, readable ${System.currentTimeMillis() - e.timeStamp} ms later")
             if (Platform.isStockHomePkg(this, pkg)) {
                 amazonHome = isHome
@@ -206,7 +211,7 @@ class HomeWatcher : Service() {
         /** Set when Glass opens Amazon's home on purpose: no redirect for 3 s, and none until another app comes up. */
         @Volatile var allowAmazonUntil = 0L
         @Volatile var userChoseAmazon = false
-        @Volatile private var choseAmazonAt = 0L
+        private val choseAmazonAt = AtomicLong()
         private const val TRAMPOLINE_MS = 3000L
 
         /** A Fire TV Settings screen: the settings app's pages, or the launcher's own settings activities. */
@@ -261,7 +266,7 @@ class HomeWatcher : Service() {
             val home = Platform.stockHome(ctx) ?: return
             allowAmazonUntil = SystemClock.elapsedRealtime() + 3000
             userChoseAmazon = true
-            choseAmazonAt = System.currentTimeMillis()
+            choseAmazonAt.set(System.currentTimeMillis())
             val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(home)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             try { ctx.startActivity(i) } catch (e: Throwable) { userChoseAmazon = false }

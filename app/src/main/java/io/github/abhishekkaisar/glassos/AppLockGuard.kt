@@ -173,10 +173,11 @@ class AppLockGuard : Service() {
         // The TV going to sleep locks the open app again.
         if (screenOn && !on) AppLock.session.end()
         screenOn = on
+        val unlocked = AppLock.session.at
         val now = System.currentTimeMillis()
         // The clock can go back (the network time arrives): neither locked apps nor the end of an unlock may be missed.
         lastTs = UsagePoll.newAfter(lastTs, now, pollMs)
-        AppLock.session.clockAt(now)
+        AppLock.session.clockAt(unlocked, now, lastTs)
         saverRead = false
         val ev = usm.queryEvents(lastTs - 300, now + UsagePoll.AHEAD_MS)
         val e = UsageEvents.Event()

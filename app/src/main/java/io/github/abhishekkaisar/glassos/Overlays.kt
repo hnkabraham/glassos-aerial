@@ -532,6 +532,10 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
     fun open(instant: Boolean = false) {
         if (isOpen) return
         isOpen = true
+        // Still closing: its end would hide the panel again.
+        scrim.animate().cancel()
+        panel.animate().cancel()
+        afterClose = null
         // The status row follows the receiver while Settings shows.
         if (mirroring) AirPlay.addListener(mirrorListener)
         updateValues()
@@ -568,8 +572,9 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
         isOpen = false
         if (mirroring) AirPlay.removeListener(mirrorListener)
         if (instant || Effects.reduceMotion) {
+            val hadFocus = hasFocus()
             visibility = View.GONE
-            act.onSettingsClosed()
+            act.onSettingsClosed(hadFocus)
             after?.invoke()
             return
         }
@@ -580,8 +585,9 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
             .setInterpolator(android.view.animation.AccelerateInterpolator(1.5f))
             .setUpdateListener { invalidateDeep(panel) }
             .withEndAction {
+                val hadFocus = hasFocus()
                 visibility = View.GONE
-                act.onSettingsClosed()
+                act.onSettingsClosed(hadFocus)
                 val then = afterClose
                 afterClose = null
                 then?.invoke()

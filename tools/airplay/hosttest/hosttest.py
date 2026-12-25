@@ -13,6 +13,7 @@ Exit status 0 when every case passed, 1 otherwise. Standard library only.
 import argparse
 import concurrent.futures
 import fnmatch
+import functools
 import hashlib
 import os
 import re
@@ -838,7 +839,7 @@ def new_sender(server):
 
 # ---------- control lane: pairing, requests, connections and stopping (patches 0013 to 0015) ----------
 
-from sender import Srp, gcm, sha512  # noqa: E402
+from sender import MirrorStream, Srp, gcm, sha512  # noqa: E402
 
 
 # (j) Pairing with the PIN.
@@ -1620,22 +1621,34 @@ def udp_timing(server):
     show_frame(server, m)
 
 
+def reaches_itself(address):
+    """Whether 127.0.0.1 can be reached from this address of this computer. A VPN's address may not let it."""
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            socket.create_connection(listener.getsockname(), timeout=1, source_address=(address, 0)).close()
+        with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b):
+            a.bind(("127.0.0.1", 0))
+            a.settimeout(1)
+            b.bind((address, 0))
+            b.sendto(b"x", a.getsockname())
+            return a.recvfrom(1)[1][0] == address
+    except OSError:
+        return False
+
+
+@functools.lru_cache(None)
 def other_address():
-    """An address of this computer other than 127.0.0.1, or None. connect() on a UDP socket sends nothing."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        try:
-            probe.connect(("192.0.2.1", 9))
-            route = probe.getsockname()[0]
-        except OSError:
-            route = None
-    for address in ("127.0.0.2", route):
+    """An address of this computer other than 127.0.0.1 that reaches 127.0.0.1, or None. connect() on a UDP socket sends
+    nothing; it tells which address would be used for that destination."""
+    addresses = ["127.0.0.2"]
+    for destination in ("192.0.2.1", "192.168.0.1", "192.168.1.1", "10.0.0.1", "172.16.0.1", "224.0.0.251"):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             try:
-                probe.bind((address, 0))
-                return address
-            except (OSError, TypeError):
+                probe.connect((destination, 9))
+                addresses.append(probe.getsockname()[0])
+            except OSError:
                 pass
-    return None
+    return next((a for a in dict.fromkeys(addresses) if a != "127.0.0.1" and reaches_itself(a)), None)
 
 
 @case("udp-from-others", "ignores them while the sender's own come")
@@ -1652,6 +1665,74 @@ def udp_from_others(server):
             other.sendto(sound.packet(5000, 1000)[0], sound.data)
         time.sleep(0.05)
         sound.play(server, 2, 1480)
+
+
+# (r) Who a stream and a session belong to (patch 0020).
+
+@case("mirror-port-taken", "keeps the stream for the sender's own connection", args=(0,))
+@case("mirror-port-taken-late", "gives it back to the sender's own connection", args=(2.5,))
+def mirror_port_taken(server, head_start):
+    """Another device connects to the mirror stream's port before the sender, and sends H.265 parameters and a frame.
+    Not checked on a Mac without a network, which has no second address."""
+    address = other_address()
+    if not address:
+        return
+    s = server.sender().connect()
+    port = stream_port(s.setup_mirror())
+    other = MirrorStream(port, bytes(16), 1, address)
+    other.config(h265_config(), h265=True)
+    other.sealed(b"\0\0\0\x10" + SLICE[:16])
+    other.packet(FRAME, (0, 0), b"", 1000)   # a packet that stays unfinished
+    time.sleep(head_start)
+    show_frame(server, MirrorStream(port, s.audio_key, s.stream_id))
+    if not other.closed():
+        raise Problem("wrong", "it kept the other device's connection")
+    late = MirrorStream(port, bytes(16), 1, address)
+    late.config(h265_config(), h265=True)
+    time.sleep(0.2)
+    s.ok("POST", "/feedback")
+    if server.seen("mirror ended"):
+        raise Problem("wrong", "another device's connection ended the stream")
+
+
+@case("mirror-two-addresses", "shows a sender whose stream comes from its other address")
+def mirror_two_addresses(server):
+    address = other_address()
+    if not address:
+        return
+    s = server.sender().connect()
+    show_frame(server, s.open_mirror(source=address))
+
+
+@case("pin-idle-client", "does not count it as a sender", pin=True)
+def pin_idle_client(server):
+    """A device that asked for the PIN and never gave it stays connected; the paired one comes and leaves."""
+    idle = server.sender(device_id="0A:00:00:00:00:03")
+    idle.info()
+    idle.ok("POST", "/pair-pin-start")
+    if server.seen("connection opened"):
+        raise Problem("wrong", "it counts a device that has not given the PIN")
+    s, m = paired_mirror(server)
+    server.wait("connection opened")
+    m.close()
+    s.close()
+    server.wait("connection closed")
+    idle.info()
+    opened, closed = (sum(text in line for line in list(server.events)) for text in ("connection opened", "connection closed"))
+    if opened != closed:
+        raise Problem("wrong", f"{opened} senders came and {closed} left, though only the idle device is there")
+
+
+@case("new-sender-order", "ends the first device's streams before the second one counts")
+def new_sender_order(server):
+    first = server.sender().connect()
+    show_frame(server, first.open_mirror())
+    server.sender(device_id="0A:00:00:00:00:02").info()
+    server.wait("connection closed")
+    order = [line for line in list(server.events) if re.search("mirror ended|connection (opened|closed)", line)]
+    kinds = [re.search("mirror ended|opened|closed", line).group() for line in order]
+    if kinds[-1] != "opened" or sorted(kinds[-3:-1]) != ["closed", "mirror ended"]:
+        raise Problem("wrong", f"the order was {', '.join(kinds)}")
 
 
 # ---------- running them ----------

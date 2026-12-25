@@ -41,8 +41,19 @@ class ReceiverScreenTest {
         assertEquals(Content.VIDEO, ReceiverScreen.content(mirror))
         assertEquals(Content.VIDEO, ReceiverScreen.content(ready.copy(mode = Mode.VIDEO)))
         assertEquals(Content.NOW_PLAYING, ReceiverScreen.content(music))
-        // A PIN comes first, even while the mirror stream is being set up.
-        assertEquals(Content.PIN, ReceiverScreen.content(mirror.copy(pin = "1234")))
+        assertEquals(Content.PIN, ReceiverScreen.content(pin))
+        assertEquals("over music", Content.PIN, ReceiverScreen.content(music.copy(pin = "1234")))
+    }
+
+    @Test fun aCodeAnotherDeviceAskedForLeavesThePictureUp() {
+        val asked = mirror.copy(pin = "1234")
+        assertEquals(Content.VIDEO, ReceiverScreen.content(asked))
+        assertTrue(ReceiverScreen.codeOverVideo(asked))
+        assertFalse("entered, closed or expired", ReceiverScreen.codeOverVideo(mirror))
+        assertFalse("a screen of its own", ReceiverScreen.codeOverVideo(pin))
+        assertFalse(ReceiverScreen.codeOverVideo(asked.copy(state = State.STOPPED)))
+        assertFalse("the picture goes on without it", ReceiverScreen.ended(asked, mirror))
+        assertFalse("the code stays when the picture ends", ReceiverScreen.ended(asked, pin))
     }
 
     @Test fun theScreenClosesWhenItsSessionEndsOrTheReceiverStops() {

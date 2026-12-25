@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.view.ContextThemeWrapper
 import android.view.View
 import android.view.WindowManager
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The Glass home in a full-screen overlay window, shown the moment Home is pressed. Android holds every
@@ -29,9 +30,8 @@ object HomeOverlay {
     private var wm: WindowManager? = null
     private var appCtx: Context? = null
     private var shownAt = 0L
-    /** Wall clock time of the last show; app foreground events after it end the overlay. */
-    @Volatile var shownWall = Long.MAX_VALUE
-        private set
+    /** Wall clock time of the last show, Long.MAX_VALUE while hidden; app foreground events after it end the overlay. */
+    val shownWall = AtomicLong(Long.MAX_VALUE)
     private val main = Handler(Looper.getMainLooper())
 
     fun allowed(ctx: Context): Boolean = Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(ctx)
@@ -54,7 +54,7 @@ object HomeOverlay {
         if (!allowed(ctx)) return
         if (onlyIfHidden && (screen != null || HomeShare.mainResumed)) return
         shownAt = SystemClock.uptimeMillis()
-        shownWall = System.currentTimeMillis()
+        shownWall.set(System.currentTimeMillis())
         scheduleChecks()
         val cur = screen
         if (cur != null) {
@@ -178,7 +178,7 @@ object HomeOverlay {
         main.removeCallbacks(retryStart)
         val s = screen ?: return
         screen = null
-        shownWall = Long.MAX_VALUE
+        shownWall.set(Long.MAX_VALUE)
         launching = false
         try { wm?.removeViewImmediate(s.root) } catch (e: Throwable) { }
         s.release()
