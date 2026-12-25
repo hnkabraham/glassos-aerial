@@ -2,7 +2,9 @@
  * A screen-mirroring receiver for this computer: the vendored UxPlay library started the way native_bridge.cpp starts
  * it, with stand-ins for what Android provides. hosttest.py runs it and reads its output.
  *
- *   hosttest_server [--port N] [--pin] [--debug]     port 0 (the default) takes a free one
+ *   hosttest_server [--port N] [--pin] [--hold] [--debug] [--few-files]
+ *                                                    port 0 (the default) takes a free one; --hold keeps other senders
+ *                                                    out while one is connected; --few-files leaves 4 files to open
  *   hosttest_server --fairplay-key KEYMSG EKEY       prints the key the library gets from a sender's 164-byte
  *                                                    fp-setup message and 72-byte ekey (all in hex), then exits
  *
@@ -23,6 +25,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <openssl/evp.h>
 
@@ -158,6 +161,7 @@ static void audio_set_progress(void *cls, uint32_t *start, uint32_t *curr, uint3
 static void audio_remote_control_id(void *cls, const char *dacp_id, const char *remote) { say("remote-control"); }
 static int video_set_codec(void *cls, video_codec_t codec) { return 0; }
 static void video_reset(void *cls, reset_type_t type) { say("video-reset type=%d", type); }
+static void conn_feedback(void *cls) { say("feedback"); }
 static void ignore(void *cls) { }
 
 /* Video hand-over (HLS) is off in the app; none of these should be reached. */
@@ -188,7 +192,7 @@ static void fill_callbacks(raop_callbacks_t *cbs, ctx_t *ctx) {
     cbs->video_process = video_process;
     cbs->video_pause = ignore;
     cbs->video_resume = ignore;
-    cbs->conn_feedback = ignore;
+    cbs->conn_feedback = conn_feedback;
     cbs->conn_reset = conn_reset;
     cbs->video_reset = video_reset;
     cbs->conn_init = conn_init;
@@ -247,9 +251,9 @@ static int fairplay_key(const char *keymsg_hex, const char *ekey_hex) {
     return 0;
 }
 
-/* Returns at "stop" or the end of stdin. read(), not stdio: a library thread that calls exit() would otherwise wait for
-   the stdin lock this thread holds. */
-static void wait_for_stop(void) {
+/* Returns at "stop" or the end of stdin; "disconnect" does what the app's "stop mirroring" does. read(), not stdio: a
+   library thread that calls exit() would otherwise wait for the stdin lock this thread holds. */
+static void wait_for_stop(raop_t *raop) {
     char line[64];
     size_t used = 0;
     char c;
@@ -261,6 +265,10 @@ static void wait_for_stop(void) {
         line[used] = '\0';
         used = 0;
         if (!strcmp(line, "stop")) return;
+        if (!strcmp(line, "disconnect")) {
+            raop_remove_known_connections(raop);
+            continue;
+        }
         fprintf(stderr, "unknown command: %s\n", line);
     }
 }
@@ -274,18 +282,24 @@ static long now_ms(void) {
 int main(int argc, char **argv) {
     unsigned short port = 0;
     bool debug = false;
+    bool few_files = false;
+    int nohold = 1;
     static ctx_t ctx;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) {
             port = (unsigned short) atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--pin")) {
             ctx.require_pin = true;
+        } else if (!strcmp(argv[i], "--hold")) {
+            nohold = 0;
         } else if (!strcmp(argv[i], "--debug")) {
             debug = true;
+        } else if (!strcmp(argv[i], "--few-files")) {
+            few_files = true;
         } else if (!strcmp(argv[i], "--fairplay-key") && i + 2 < argc) {
             return fairplay_key(argv[i + 1], argv[i + 2]);
         } else {
-            fprintf(stderr, "usage: hosttest_server [--port N] [--pin] [--debug] | --fairplay-key KEYMSG EKEY\n");
+            fprintf(stderr, "usage: hosttest_server [--port N] [--pin] [--hold] [--debug] [--few-files] | --fairplay-key KEYMSG EKEY\n");
             return 2;
         }
     }
@@ -301,9 +315,9 @@ int main(int argc, char **argv) {
     raop_set_log_level(raop, debug ? LOGGER_DEBUG : LOGGER_ERR);
     raop_set_log_callback(raop, log_line, NULL);
 
-    /* nohold as in the app's default settings (allow_new_conn): a new sender replaces the one connected. No key file:
-       the pairing key then comes from the device id. */
-    if (raop_init2(raop, 1, "02:00:00:00:00:01", "") < 0) return 3;
+    /* nohold as in the app's default settings (allow_new_conn): a new sender replaces the one connected; --hold is the
+       other setting. No key file: the pairing key then comes from the device id. */
+    if (raop_init2(raop, nohold, "02:00:00:00:00:01", "") < 0) return 3;
     if (ctx.require_pin) {
         int pin = random_pin();
         if (pin < 0) return 3;
@@ -326,9 +340,15 @@ int main(int argc, char **argv) {
         return 3;
     }
     raop_set_port(raop, port);
+    if (few_files) {   /* the lowest number that is free now, and the next three */
+        int next = dup(STDIN_FILENO);
+        struct rlimit limit = { .rlim_cur = next + 4, .rlim_max = next + 4 };
+        close(next);
+        if (next < 0 || setrlimit(RLIMIT_NOFILE, &limit) < 0) return 3;
+    }
     say("ready port=%d", port);
 
-    wait_for_stop();
+    wait_for_stop(raop);
     long start = now_ms();
     raop_stop_httpd(raop);
     say("stopped ms=%ld", now_ms() - start);

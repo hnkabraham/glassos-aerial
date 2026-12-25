@@ -13,6 +13,8 @@
  *
  *=================================================================
  * modified by fduncanh 2021-2022
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include <stdlib.h>
@@ -142,9 +144,15 @@ utils_hwaddr_airplay(char *str, int strlen, const char *hwaddr, int hwaddrlen)
 }
 
 char *utils_parse_hex(const char *str, int str_len, int *data_len) {
-    assert(str_len % 2 == 0);
+    /* GlassOS: this and the next three return NULL if memory runs out */
+    if (str_len < 0 || str_len % 2 != 0) {
+        return NULL;
+    }
 
-    char *data = malloc(str_len / 2);
+    char *data = malloc(str_len / 2 + 1);
+    if (!data) {
+        return NULL;
+    }
 
     for (int i = 0; i < (str_len / 2); i++) {
         char c_1 = str[i * 2];
@@ -179,7 +187,10 @@ char *utils_parse_hex(const char *str, int str_len, int *data_len) {
 }
 
 char *utils_hex_to_string(const unsigned char *hex, int hex_len) {
-    char *hex_str = (char *) malloc(2*hex_len + 1);
+    char *hex_str = (char *) calloc(2*hex_len + 1, sizeof(char));
+    if (!hex_str) {
+        return NULL;
+    }
     char* pos = hex_str;
     for (int i = 0; i < hex_len; i++) {
         snprintf(pos, 3, "%2.2x", *(hex + i));
@@ -189,15 +200,17 @@ char *utils_hex_to_string(const unsigned char *hex, int hex_len) {
 }
 
 char *utils_data_to_string(const unsigned char *data, int datalen, int chars_per_line) {
-    assert(datalen >= 0);
-    assert(chars_per_line > 0);
-    assert (datalen < (SIZE_MAX -1 ) /3 );
+    if (!data || datalen < 0 || datalen > INT_MAX / 4 - 2 || chars_per_line <= 0) {
+        return NULL;
+    }
     int len = 3*datalen + 1;
     if (datalen > chars_per_line) {
         len += (datalen-1)/chars_per_line;
     }
     char *str = (char *) calloc(len + 1, sizeof(char));
-    assert(str);
+    if (!str) {
+        return NULL;
+    }
     char *p = str;
     int n = len + 1;
     for (int i = 0; i < datalen; i++) {
@@ -211,16 +224,17 @@ char *utils_data_to_string(const unsigned char *data, int datalen, int chars_per
         p += 3;
     }
     snprintf(p, n, "\n");
-    n--;
-    p++;
-    assert(p == &(str[len]));
-    assert(len == (int) strlen(str));
     return str;
 }
 
 char *utils_data_to_text(const char *data, int datalen) {
-    char *ptr = (char *) calloc(datalen + 1, sizeof(char));
-    assert(ptr);
+    if (!data || datalen < 0) {
+        return NULL;
+    }
+    char *ptr = (char *) calloc((size_t) datalen + 1, sizeof(char));
+    if (!ptr) {
+        return NULL;
+    }
     strncpy(ptr, data, datalen);
     char *p = ptr;
     while (p) {
@@ -255,8 +269,9 @@ int utils_ipaddress_to_string(int addresslen, const unsigned char *address, unsi
     unsigned char ipv6_link_local_prefix[] = { 0xfe, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0 };
     assert(sizeof_string > 0);
     assert(string);
-    if (addresslen != 4 && addresslen != 16) { //invalid address length   (only ipv4 and ipv6 allowed)
-        string[0] = '\0';
+    string[0] = '\0';
+    if (!address || (addresslen != 4 && addresslen != 16)) { //invalid address length   (only ipv4 and ipv6 allowed)
+        return 0;
     }
     if (addresslen == 4) {          /* IPV4 */
         ret = snprintf(string, sizeof_string, "%d.%d.%d.%d", address[0], address[1], address[2], address[3]);
@@ -280,59 +295,46 @@ char *utils_strip_data_from_plist_xml(char *plist_xml) {
     /* returns NULL   if no data needs to be stripped out.
      * returns pointer to newly-allocated stripped text char *xml 
      * WHICH (like plist_xml) MUST BE FREED AFTER USE*/
-    assert(plist_xml);
-    int len = (int) strlen(plist_xml);
-    char *last =  plist_xml + len * sizeof(char); // position of null termination of plist_xml
-    char *xml = NULL;
-    char line[81] = { '\0' };
-    char *begin = strstr(plist_xml, "<data>");
-    if (!begin) {
-        /* there are no data lines, nothing to do */
+    /* GlassOS: also NULL for no text at all (a request whose plist cannot be read) and when memory runs out. The
+     * result is never longer than plist_xml: lines are only replaced by a shorter one. */
+    if (!plist_xml || !strstr(plist_xml, "<data>")) {
         return NULL;
-    } else {
-        xml = (char *) calloc((len + 1), sizeof(char));
-        if (!xml) {
-          printf("memory allocation failed (xml)\n");
-          exit(1);
-        }
     }
-    char *ptr1 = plist_xml;
-    char *ptr2 = xml;
-    do {
-        char *eol = strchr(begin,'\n');
-        int nchars = eol + 1 - ptr1;
-        memcpy(ptr2, ptr1, nchars);
-        ptr2 += nchars;
-        ptr1 += nchars;
-        char *end = strstr(ptr1, "</data>");
-        assert(end);
-        int count = 0;
-        char *eol_data = NULL;
-        do {
-            eol_data = eol;
-            eol = strchr(eol + 1, '\n');
-            count++;
-        } while (eol < end);
-        count--;   // last '\n' counted ends the first non-data line (contains "</data>")
-        if (count > 1) {
-             snprintf(line, sizeof(line), "        (%d lines data omitted, 64 chars/line)\n", count);
-             nchars = strlen(line);
-             memcpy(ptr2, line, nchars);
-             ptr2 += nchars;
-             ptr1 = eol_data + 1;
-        } else {
-             nchars = eol_data + 1 - ptr1;
-             memcpy(ptr2, ptr1, nchars);
-             ptr2 += nchars;
-             ptr1 += nchars; 
-	}
-	begin = strstr(ptr1, "<data>");
-	if (begin == NULL) {
-            nchars = (int) (last + 1 - ptr1);
-            memcpy(ptr2, ptr1, nchars);   //includes the  null terminator
+    char *xml = (char *) calloc(strlen(plist_xml) + 1, sizeof(char));
+    if (!xml) {
+        return NULL;
+    }
+    const char *src = plist_xml;
+    char *dst = xml;
+    const char *begin;
+    while ((begin = strstr(src, "<data>")) != NULL) {
+        const char *first = strchr(begin, '\n');   // the data starts on the next line
+        const char *end = first ? strstr(first, "</data>") : NULL;
+        if (!end) {
             break;
         }
-    } while (ptr1 <= last);
+        const char *last = ++first;                 // the line with "</data>"
+        int count = 0;
+        for (const char *p = first; p < end; p++) {
+            if (*p == '\n') {
+                last = p + 1;
+                count++;
+            }
+        }
+        memcpy(dst, src, first - src);
+        dst += first - src;
+        char line[81] = { '\0' };
+        int nchars = snprintf(line, sizeof(line), "        (%d lines data omitted, 64 chars/line)\n", count);
+        if (count > 1 && nchars < last - first) {
+            memcpy(dst, line, nchars);
+            dst += nchars;
+        } else {
+            memcpy(dst, first, last - first);
+            dst += last - first;
+        }
+        src = last;
+    }
+    strcpy(dst, src);
     return xml;
 }
 
@@ -351,7 +353,9 @@ const char *gmt_time_string() {
 int parse_int(const char * str) {
     /* verify that a string represents a non-negative int, and return it, or return -1 */
     char *end_ptr;
-    assert(str);
+    if (!str) {
+        return -1;
+    }
     long val = strtol(str, &end_ptr, 10);
     if ((val == 0 && end_ptr == str) || *end_ptr != '\0') {
         return -1;

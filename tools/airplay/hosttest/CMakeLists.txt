@@ -120,8 +120,4 @@ target_compile_definitions(hosttest_server PRIVATE
 # The library always listens on every interface. netutils.c has its only bind(): sent through server.c, which binds to
 # loopback instead, the test is never reachable from the network and the library's source stays as it is.
 set_source_files_properties(${UXPLAY_LIB}/netutils.c PROPERTIES COMPILE_DEFINITIONS "bind=hosttest_bind")
-if(SANITIZE)
-    # it reads integers at any address, as the packets have them
-    set_source_files_properties(${UXPLAY_LIB}/byteutils.c PROPERTIES COMPILE_OPTIONS "-fno-sanitize=alignment")
-endif()
 target_link_libraries(hosttest_server PRIVATE llhttp playfair plist OpenSSL::Crypto Threads::Threads m)

@@ -32,7 +32,7 @@ did not return) or `WRONG` (anything else).
 
 - The library listens on every interface and has no option for it. `netutils.c` is compiled with `bind` renamed, and
   `server.c` binds to loopback instead, so the network never reaches the test.
-- Two of UBSan's checks are off for `playfair/`, one for llhttp and one for `byteutils.c`: every ordinary session would
-  trip them. `CMakeLists.txt` says which.
+- Two of UBSan's checks are off for `playfair/` and one for llhttp: every ordinary session would trip them.
+  `CMakeLists.txt` says which.
 - Leaks are not checked: the sanitizer cannot on macOS.
 - Discovery, decoding, the Kotlin side and the JNI callbacks are not tested.

@@ -14,6 +14,8 @@
  *
  *=================================================================
  * modified by fduncanh 2021-23
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 // Some of the code in here comes from https://github.com/juhovh/shairplay/pull/25/files
@@ -46,6 +48,11 @@
 #define RAOP_NTP_MAX_DISP ((16ull   << 32))         // maximum dispersion
 
 #define RAOP_NTP_CLOCK_BASE (2208988800ull << 32)
+
+/* GlassOS: how long an answer may take, in ns; the timeout of the socket is as long */
+#define RAOP_NTP_ANSWER_NSECS 300000000ull
+/* GlassOS: after so long without a packet the sender may have changed its address; its answers come every 3 s */
+#define RAOP_SENDER_SILENT_NSECS 4000000000ull
 
 typedef struct raop_ntp_data_s {
     uint64_t time; // The local wall clock time at time of ntp packet arrival
@@ -98,12 +105,18 @@ struct raop_ntp_s {
 };
 
 /* for use in syncing audio before a first rtp_sync */
+/* GlassOS: set by the mirror thread, read by the audio thread */
 void raop_ntp_set_video_arrival_offset(raop_ntp_t* raop_ntp, const uint64_t *offset) {
+    MUTEX_LOCK(raop_ntp->sync_params_mutex);
     raop_ntp->video_arrival_offset = *offset;
+    MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
 }
 
 uint64_t raop_ntp_get_video_arrival_offset(raop_ntp_t* raop_ntp) {
-    return raop_ntp->video_arrival_offset;
+    MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    uint64_t offset = raop_ntp->video_arrival_offset;
+    MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    return offset;
 }
 
 /*
@@ -173,6 +186,7 @@ raop_ntp_t *raop_ntp_init(logger_t *logger, raop_callbacks_t *callbacks, const c
 
     raop_ntp->running = 0;
     raop_ntp->joined = 1;
+    raop_ntp->tsock = -1;
 
     uint64_t time = raop_ntp_get_local_time();
 
@@ -205,6 +219,31 @@ raop_ntp_destroy(raop_ntp_t *raop_ntp)
         MUTEX_DESTROY(raop_ntp->sync_params_mutex);
         free(raop_ntp);
     }
+}
+
+/* GlassOS: whether to take a UDP packet for one of the sender's. Anybody on the network can send to the ports for
+ * audio and timing. The sender's packets normally come from the address of its RTSP connection, and while they do
+ * (*heard, 0 at first, is when the last one came) others are ignored. A sender with two network interfaces may use its
+ * other address for them: as none come from the first one then, all are accepted. */
+bool
+raop_ntp_is_sender(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from, uint64_t *heard)
+{
+    const struct sockaddr_storage *remote = &raop_ntp->remote_saddr;
+    uint64_t now = raop_ntp_get_local_time();
+    bool same = false;
+
+    if (from->ss_family == AF_INET && remote->ss_family == AF_INET) {
+        same = !memcmp(&((const struct sockaddr_in *) from)->sin_addr,
+                       &((const struct sockaddr_in *) remote)->sin_addr, sizeof(struct in_addr));
+    } else if (from->ss_family == AF_INET6 && remote->ss_family == AF_INET6) {
+        same = !memcmp(&((const struct sockaddr_in6 *) from)->sin6_addr,
+                       &((const struct sockaddr_in6 *) remote)->sin6_addr, sizeof(struct in6_addr));
+    }
+    if (same) {
+        *heard = now;
+        return true;
+    }
+    return now - *heard > RAOP_SENDER_SILENT_NSECS;
 }
 
 unsigned short raop_ntp_get_port(raop_ntp_t *raop_ntp) {
@@ -256,7 +295,8 @@ raop_ntp_flush_socket(int fd)
 #else
     int bytes_available = 0;
 #endif
-    while (IOCTLSOCKET(fd, FIONREAD, &bytes_available) == 0 && bytes_available > 0)
+    /* GlassOS: not without end, should somebody send faster than this reads */
+    for (int i = 0; i < 1000 && IOCTLSOCKET(fd, FIONREAD, &bytes_available) == 0 && bytes_available > 0; i++)
     {
         // We are guaranteed that we won't block, because bytes are available.
         // Read 1 byte. Extra bytes in the datagram will be discarded.
@@ -267,6 +307,15 @@ raop_ntp_flush_socket(int fd)
             break;
         }
     }
+}
+
+static int
+raop_ntp_is_running(raop_ntp_t *raop_ntp)
+{
+    MUTEX_LOCK(raop_ntp->run_mutex);
+    int running = raop_ntp->running;
+    MUTEX_UNLOCK(raop_ntp->run_mutex);
+    return running;
 }
 
 static THREAD_RETVAL
@@ -282,16 +331,9 @@ raop_ntp_thread(void *arg)
     raop_ntp_data_t data_sorted[RAOP_NTP_DATA_COUNT];
     const unsigned  two_pow_n[RAOP_NTP_DATA_COUNT] = {2, 4, 8, 16, 32, 64, 128, 256};
     bool logger_debug = (logger_get_level(raop_ntp->logger) >= LOGGER_DEBUG);
-    uint64_t recv_time = 0, client_ref_time = 0;
+    uint64_t recv_time = 0, client_ref_time = 0, sender_heard = 0;
 
-    while (1) {
-        MUTEX_LOCK(raop_ntp->run_mutex);
-        if (!raop_ntp->running) {
-            MUTEX_UNLOCK(raop_ntp->run_mutex);
-            break;
-        }
-        MUTEX_UNLOCK(raop_ntp->run_mutex);
-
+    while (raop_ntp_is_running(raop_ntp)) {
         // Flush the socket in case a super delayed response arrived or something
         raop_ntp_flush_socket(raop_ntp->tsock);
 
@@ -316,17 +358,24 @@ raop_ntp_thread(void *arg)
                      sock_err, SOCKET_ERROR_STRING(sock_err));
         } else {
             // Read response
-            response_len = recvfrom(raop_ntp->tsock, (char *)response, sizeof(response), 0, NULL, NULL);
-            if (response_len < 0) {
+            /* GlassOS: an answer is as long as the request, and the sender's. Others are passed over. */
+            bool answered = false;
+            do {
+                struct sockaddr_storage saddr;
+                socklen_t saddrlen = sizeof(saddr);
+                response_len = recvfrom(raop_ntp->tsock, (char *)response, sizeof(response), 0,
+                                        (struct sockaddr *) &saddr, &saddrlen);
+                answered = (response_len >= (int) sizeof(request) &&
+                            raop_ntp_is_sender(raop_ntp, &saddr, &sender_heard));
+            } while (!answered && response_len >= 0 && raop_ntp_is_running(raop_ntp) &&
+                     raop_ntp_get_local_time() - send_time < RAOP_NTP_ANSWER_NSECS);
+            if (!answered) {
                 char time[30];
                 ntp_timestamp_to_time(send_time, time, sizeof(time));
                 logger_log(raop_ntp->logger, LOGGER_DEBUG , "raop_ntp receive timeout (request sent %s)", time);
 	    } else {
                 recv_time = raop_ntp_get_local_time();
                 client_ref_time = byteutils_get_long_be(response, 24);
-                if (!raop_ntp->client_time_received) {
-                    raop_ntp->client_time_received = true;
-                }
                 //local time of the server when the NTP response packet returns
                 int64_t t3 = (int64_t) recv_time;
 
@@ -373,6 +422,8 @@ raop_ntp_thread(void *arg)
 
                 MUTEX_LOCK(raop_ntp->sync_params_mutex);
 
+                /* GlassOS: together with the first offset, or a frame could be converted in between, without one */
+                raop_ntp->client_time_received = true;
                 int64_t correction = offset - raop_ntp->sync_offset;
                 raop_ntp->sync_offset = offset;
                 raop_ntp->sync_dispersion = dispersion;
@@ -388,7 +439,12 @@ raop_ntp_thread(void *arg)
         MUTEX_LOCK(raop_ntp->wait_mutex);
         clock_gettime(CLOCK_REALTIME, &wait_time);
         wait_time.tv_sec += 3;
-        pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time);
+        /* GlassOS: raop_ntp_stop clears running, then signals with wait_mutex held. A signal from before this wait is
+         * lost, so do not wait when running is cleared already. */
+        while (raop_ntp_is_running(raop_ntp) &&
+               pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time) == 0) {
+            /* woken without a reason, or running is cleared now */
+        }
         MUTEX_UNLOCK(raop_ntp->wait_mutex);
     }
 
@@ -410,7 +466,10 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     assert(raop_ntp);
     assert(timing_lport);
 
-    raop_ntp->timing_lport = *timing_lport;
+    /* GlassOS: a thread that has ended by itself is joined first, or it would be in the way of the new one */
+    if (!raop_ntp_is_running(raop_ntp)) {
+        raop_ntp_stop(raop_ntp);
+    }
 
     MUTEX_LOCK(raop_ntp->run_mutex);
     if (raop_ntp->running || !raop_ntp->joined) {
@@ -419,6 +478,7 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     }
 
     /* Initialize ports and sockets */
+    raop_ntp->timing_lport = *timing_lport;
     if (raop_ntp->remote_saddr.ss_family == AF_INET6) {
         use_ipv6 = 1;
     }
@@ -428,28 +488,35 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
         MUTEX_UNLOCK(raop_ntp->run_mutex);
         return;
     }
-    *timing_lport = raop_ntp->timing_lport;
 
     /* Create the thread and initialize running values */
     raop_ntp->running = 1;
     raop_ntp->joined = 0;
     
     THREAD_CREATE(raop_ntp->thread, raop_ntp_thread, raop_ntp);
+    if (!raop_ntp->thread) {
+        /* GlassOS: THREAD_CREATE failed: there is nothing to join, so be stopped again */
+        logger_log(raop_ntp->logger, LOGGER_ERR, "raop_ntp could not start its thread");
+        CLOSESOCKET(raop_ntp->tsock);
+        raop_ntp->tsock = -1;
+        raop_ntp->running = 0;
+        raop_ntp->joined = 1;
+        MUTEX_UNLOCK(raop_ntp->run_mutex);
+        return;
+    }
+    *timing_lport = raop_ntp->timing_lport;
     MUTEX_UNLOCK(raop_ntp->run_mutex);
 }
 
+/* GlassOS: may be called at any time but from the thread itself: before a start, after the thread has ended by itself,
+ * twice. Whenever there is a thread to join it is joined, and what sockets are left are closed. */
 void
 raop_ntp_stop(raop_ntp_t *raop_ntp)
 {
     assert(raop_ntp);
 
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
     MUTEX_LOCK(raop_ntp->run_mutex);
-    if (!raop_ntp->running || raop_ntp->joined) {
-        MUTEX_UNLOCK(raop_ntp->run_mutex);
-        return;
-    }
+    int joined = raop_ntp->joined;
     raop_ntp->running = 0;
     MUTEX_UNLOCK(raop_ntp->run_mutex);
 
@@ -459,7 +526,9 @@ raop_ntp_stop(raop_ntp_t *raop_ntp)
     COND_SIGNAL(raop_ntp->wait_cond);
     MUTEX_UNLOCK(raop_ntp->wait_mutex);
 
-    THREAD_JOIN(raop_ntp->thread);
+    if (!joined) {
+        THREAD_JOIN(raop_ntp->thread);
+    }
 
     if (raop_ntp->tsock != -1) {
         CLOSESOCKET(raop_ntp->tsock);
@@ -507,12 +576,13 @@ uint64_t raop_ntp_get_local_time() {
  * Returns the current time in nano seconds according to the remote wall clock.
  */
 uint64_t raop_ntp_get_remote_time(raop_ntp_t *raop_ntp) {
-    if  (!raop_ntp->client_time_received) {
-        return 0;
-    }
     MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    bool received = raop_ntp->client_time_received;
     int64_t offset = raop_ntp->sync_offset;
     MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    if (!received) {
+        return 0;
+    }
     return (uint64_t) ((int64_t) raop_ntp_get_local_time() + offset);
 }
 
@@ -520,12 +590,13 @@ uint64_t raop_ntp_get_remote_time(raop_ntp_t *raop_ntp) {
  * Returns the local wall clock time in nano seconds for the given point in remote clock time
  */
 uint64_t raop_ntp_convert_remote_time(raop_ntp_t *raop_ntp, uint64_t remote_time) {
-    if  (!raop_ntp->client_time_received) {
-        return 0;
-    }
     MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    bool received = raop_ntp->client_time_received;
     int64_t offset = raop_ntp->sync_offset;
     MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    if (!received) {
+        return 0;
+    }
     return (uint64_t) ((int64_t) remote_time - offset);
 }
 
@@ -533,11 +604,12 @@ uint64_t raop_ntp_convert_remote_time(raop_ntp_t *raop_ntp, uint64_t remote_time
  * Returns the remote wall clock time in nano seconds for the given point in local clock time
  */
 uint64_t raop_ntp_convert_local_time(raop_ntp_t *raop_ntp, uint64_t local_time) {
-    if  (!raop_ntp->client_time_received) {
-        return 0;
-    }
     MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    bool received = raop_ntp->client_time_received;
     int64_t offset = raop_ntp->sync_offset;
     MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    if (!received) {
+        return 0;
+    }
     return (uint64_t) ((int64_t) local_time + offset);
 }

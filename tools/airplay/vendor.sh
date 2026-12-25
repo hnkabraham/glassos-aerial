@@ -72,6 +72,7 @@ app/proguard-rules.pro                              airplay/consumer-rules.pro
 PORTED_FILES="
 app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt        airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/service/AirPlayService.kt
 app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt        airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/service/Session.kt
+app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt        airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/audio/SenderVolume.kt
 app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt                         airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/AirPlayConfig.kt
 app/src/main/kotlin/io/github/jqssun/airplay/Display.kt                       airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/render/DisplayInfo.kt
 app/src/main/kotlin/io/github/jqssun/airplay/renderer/AudioConfig.kt          airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/render/AudioConfig.kt

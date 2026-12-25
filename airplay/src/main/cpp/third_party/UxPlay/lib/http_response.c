@@ -10,6 +10,10 @@
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  *  Lesser General Public License for more details.
+ *
+ *===================================================================
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include <stdlib.h>
@@ -23,6 +27,7 @@
 struct http_response_s {
     int complete;
     int disconnect;
+    int failed;       /* GlassOS: memory ran out: there is no response to send */
 
     char *data;
     int buffer_size;
@@ -34,16 +39,24 @@ static void
 http_response_add_data(http_response_t *response, const char *data, int datalen)
 {
     assert(response);
-    assert(data);
-    assert(datalen > 0);
+
+    /* GlassOS: nothing to add (as for a header without a value), or nothing to add it to */
+    if (response->failed || !data || datalen <= 0) {
+        return;
+    }
 
     size_t newbufsize = response->buffer_size;
     while (response->data_length + datalen > newbufsize) {
         newbufsize *= 2;
     }
     if (newbufsize != response->buffer_size) {
-        response->data = realloc(response->data, newbufsize);
-        assert(response->data);
+        char *newdata = realloc(response->data, newbufsize);
+        if (!newdata) {
+            response->failed = 1;
+            response->disconnect = 1;
+            return;
+        }
+        response->data = newdata;
         response->buffer_size = newbufsize;
     }
     memcpy(response->data+response->data_length, data, datalen);
@@ -190,8 +203,8 @@ http_response_get_data(http_response_t *response, int *datalen)
 {
     assert(response);
     assert(datalen);
-    assert(response->complete);
 
-    *datalen = response->data_length;
+    /* GlassOS: half a response is none */
+    *datalen = (response->complete && !response->failed) ? response->data_length : 0;
     return response->data;
 }

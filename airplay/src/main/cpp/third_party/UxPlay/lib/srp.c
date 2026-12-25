@@ -28,6 +28,8 @@
  *===========================================================================
  * updated (2023) by fduncanh to replace deprecated openssl SHA* hash functions
  * modified (2023) by fduncanh for use with Apple's pair-setup-pin protocol
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 #define APPLE_VARIANT
 #ifdef WIN32
@@ -39,7 +41,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <assert.h>
 #include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/err.h>
@@ -206,18 +207,23 @@ static struct NGHex global_Ng_constants[] = {
 };
 
 
+static void delete_ng( NGConstant * ng );
+
 static NGConstant * new_ng( SRP_NGType ng_type, const char * n_hex, const char * g_hex )
 {
+    /* GlassOS: returns 0 on failure */
     NGConstant * ng   = (NGConstant *) malloc( sizeof(NGConstant) );
     if (!ng) {
-        printf("Memory allocation failure (ng)\n");
-        exit(1);
+        return 0;
     }
     ng->N             = BN_new();
     ng->g             = BN_new();
 
-    if( !ng || !ng->N || !ng->g )
+    if( !ng->N || !ng->g )
+    {
+       delete_ng( ng );
        return 0;
+    }
 
     if ( ng_type != SRP_NG_CUSTOM )
     {
@@ -227,8 +233,11 @@ static NGConstant * new_ng( SRP_NGType ng_type, const char * n_hex, const char *
         n_hex = global_Ng_constants[ idx ].n_hex;
         g_hex = global_Ng_constants[ idx ].g_hex;
     }
-    BN_hex2bn( &ng->N, n_hex );
-    BN_hex2bn( &ng->g, g_hex );
+    if ( !BN_hex2bn( &ng->N, n_hex ) || !BN_hex2bn( &ng->g, g_hex ) )
+    {
+       delete_ng( ng );
+       return 0;
+    }
 
     return ng;
 }
@@ -245,8 +254,11 @@ static void delete_ng( NGConstant * ng )
    }
 }
 
+/* GlassOS: a step that fails is remembered, and hash_final then fails, so that callers need to check only that. A NULL
+ * context (hash_create without memory) is such a failure too. */
 typedef struct HashCTX_s {
    EVP_MD_CTX *digest_ctx;
+   int failed;
 } HashCTX_t;
 
 
@@ -299,7 +311,6 @@ static void handle_error(const char* location) {
     long error = ERR_get_error();
     const char* error_str = ERR_error_string(error, NULL);
     fprintf(stderr, "SRP error at %s: %s\n", location, error_str);
-    exit(EXIT_FAILURE);
 }
 
 static void hash_destroy( HashCTX_t *ctx) {
@@ -311,21 +322,33 @@ static void hash_destroy( HashCTX_t *ctx) {
 
 static HashCTX_t *hash_create()
 {
-  HashCTX_t *ctx = (HashCTX_t *) malloc(sizeof(HashCTX_t));
-  assert(ctx != NULL);
+  HashCTX_t *ctx = (HashCTX_t *) calloc(1, sizeof(HashCTX_t));
+  if (!ctx)
+    return 0;
   ctx->digest_ctx = EVP_MD_CTX_new();
-  assert(ctx->digest_ctx != NULL);
+  if (!ctx->digest_ctx) {
+    free(ctx);
+    return 0;
+  }
   return ctx;
 }
 		    
-int hash_reset( HashCTX_t *ctx)
+static int hash_reset( HashCTX_t *ctx)
 {
-  return EVP_MD_CTX_reset( ctx->digest_ctx); 
+  if (!ctx)
+    return 0;
+  if (!EVP_MD_CTX_reset( ctx->digest_ctx)) {
+    ctx->failed = 1;
+    return 0;
+  }
+  return 1;
 }
 
 static int hash_init( SRP_HashAlgorithm alg, HashCTX_t *ctx)
 {
-  int ret;
+  int ret = 0;
+  if (!ctx)
+    return 0;
   switch (alg)
     {
       case SRP_SHA1  :
@@ -344,22 +367,29 @@ static int hash_init( SRP_HashAlgorithm alg, HashCTX_t *ctx)
         ret = EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL);
         break;
       default:
-        return -1;
+        break;
     }
+    if (!ret)
+        ctx->failed = 1;
     return ret;    
 }
 
 static int hash_update( SRP_HashAlgorithm alg, HashCTX_t *ctx, const void *data, size_t len )
 {
+    if (!ctx)
+        return 0;
     int ret = EVP_DigestUpdate(ctx->digest_ctx, data, len);
     if (!ret) {  
         handle_error(__func__);
+        ctx->failed = 1;
     }
     return ret;
 }
 
 static int hash_final( SRP_HashAlgorithm alg, HashCTX_t *ctx, unsigned char *md, unsigned int *md_len )
 {
+    if (!ctx || ctx->failed)
+        return 0;
     int ret = EVP_DigestFinal_ex(ctx->digest_ctx, md, md_len);
     if (!ret) {
         handle_error(__func__);
@@ -406,9 +436,9 @@ static BIGNUM * H_nn_orig( SRP_HashAlgorithm alg, const BIGNUM * n1, const BIGNU
        return 0;
     BN_bn2bin(n1, bin);
     BN_bn2bin(n2, bin + len_n1);
-    hash( alg, bin, nbytes, buff );
+    int ok = hash( alg, bin, nbytes, buff ) != 0;
     free(bin);
-    return BN_bin2bn(buff, hash_length(alg), NULL);
+    return ok ? BN_bin2bn(buff, hash_length(alg), NULL) : 0;
 }
 
 static BIGNUM * H_nn_rfc5054( SRP_HashAlgorithm alg, const BIGNUM * N, const BIGNUM * n1, const BIGNUM * n2 )
@@ -430,9 +460,9 @@ static BIGNUM * H_nn_rfc5054( SRP_HashAlgorithm alg, const BIGNUM * N, const BIG
     memset(bin, 0, nbytes);
     BN_bn2bin(n1, bin + (len_N - len_n1));
     BN_bn2bin(n2, bin + (len_N + len_N - len_n2));
-    hash( alg, bin, nbytes, buff );
+    int ok = hash( alg, bin, nbytes, buff ) != 0;
     free(bin);
-    return BN_bin2bn(buff, hash_length(alg), NULL);
+    return ok ? BN_bin2bn(buff, hash_length(alg), NULL) : 0;
 }
 
 static BIGNUM * H_ns( SRP_HashAlgorithm alg, const BIGNUM * n, const unsigned char * bytes, int len_bytes )
@@ -445,9 +475,9 @@ static BIGNUM * H_ns( SRP_HashAlgorithm alg, const BIGNUM * n, const unsigned ch
        return 0;
     BN_bn2bin(n, bin);
     memcpy( bin + len_n, bytes, len_bytes );
-    hash( alg, bin, nbytes, buff );
+    int ok = hash( alg, bin, nbytes, buff ) != 0;
     free(bin);
-    return BN_bin2bn(buff, hash_length(alg), NULL);
+    return ok ? BN_bin2bn(buff, hash_length(alg), NULL) : 0;
 }
 
 static BIGNUM * calculate_x( SRP_HashAlgorithm alg, const BIGNUM * salt, const char * username, const unsigned char * password, int password_len )
@@ -460,8 +490,10 @@ static BIGNUM * calculate_x( SRP_HashAlgorithm alg, const BIGNUM * salt, const c
     hash_update( alg, ctx, username, strlen(username) );
     hash_update( alg, ctx, ":", 1 );
     hash_update( alg, ctx, password, password_len );
-    hash_final( alg, ctx, ucp_hash, &ucp_hash_len );
+    int ok = hash_final( alg, ctx, ucp_hash, &ucp_hash_len );
     hash_destroy ( ctx);
+    if (!ok)
+       return 0;
 
     return H_ns( alg, salt, ucp_hash, hash_length(alg) );
 }
@@ -471,21 +503,27 @@ static void update_hash_n( SRP_HashAlgorithm alg, HashCTX_t *ctx, const BIGNUM *
     unsigned long len = BN_num_bytes(n);
     unsigned char * n_bytes = (unsigned char *) malloc( len );
     if (!n_bytes)
+    {
+       if (ctx)
+          ctx->failed = 1;
        return;
+    }
     BN_bn2bin(n, n_bytes);
     hash_update(alg, ctx, n_bytes, len);
     free(n_bytes);
 }
 
-static void hash_num( SRP_HashAlgorithm alg, const BIGNUM * n, unsigned char * dest )
+/* GlassOS: this, hash_session_key, calculate_M and calculate_H_AMK return 0 on failure */
+static int hash_num( SRP_HashAlgorithm alg, const BIGNUM * n, unsigned char * dest )
 {
     int             nbytes = BN_num_bytes(n);
     unsigned char * bin    = (unsigned char *) malloc( nbytes );
     if(!bin)
-       return;
+       return 0;
     BN_bn2bin(n, bin);
-    hash( alg, bin, nbytes, dest );
+    int ok = hash( alg, bin, nbytes, dest ) != 0;
     free(bin);
+    return ok;
 }
 
 #ifdef APPLE_VARIANT
@@ -499,31 +537,31 @@ static int hash_session_key( SRP_HashAlgorithm alg, const BIGNUM * n, unsigned c
     int             nbytes = BN_num_bytes(n);
     unsigned char * bin    = (unsigned char *) malloc( nbytes );
     unsigned char fourbytes[4] = { 0 };  //Apple's modified SRP protocol
-    unsigned int len1, len2;
+    unsigned int len1 = 0, len2 = 0;
     if(!bin)
-       return -1;
+       return 0;
     BN_bn2bin(n, bin);
     
     ctx = hash_create();
     hash_init(alg, ctx);
     hash_update( alg, ctx, bin, nbytes);
     hash_update( alg, ctx, fourbytes, sizeof(fourbytes));
-    hash_final( alg, ctx, dest, &len1);
+    int ok = hash_final( alg, ctx, dest, &len1);
     hash_reset( ctx);
 
     fourbytes[3] = 1;
     hash_init(alg, ctx);
     hash_update( alg, ctx, bin, nbytes);
     hash_update( alg, ctx, fourbytes, sizeof(fourbytes));
-    hash_final( alg, ctx, dest + len1, &len2);
+    ok = hash_final( alg, ctx, dest + len1, &len2) && ok;
     hash_destroy( ctx);
 
     free(bin);
-    return len1 + len2;
+    return ok;
 }
 #endif
 
-static void calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char * dest, const char * I, const BIGNUM * s,
+static int calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char * dest, const char * I, const BIGNUM * s,
                          const BIGNUM * A, const BIGNUM * B, const unsigned char * K )
 {
     unsigned char H_N[ SHA512_DIGEST_LENGTH ] = {0};
@@ -535,9 +573,9 @@ static void calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char * 
     int           i = 0;
     int           hash_len = hash_length(alg);
 
-    hash_num( alg, ng->N, H_N );
-    hash_num( alg, ng->g, H_g );
-    hash(alg, (const unsigned char *)I, strlen(I), H_I);
+    if ( !hash_num( alg, ng->N, H_N ) || !hash_num( alg, ng->g, H_g ) ||
+         !hash(alg, (const unsigned char *)I, strlen(I), H_I) )
+       return 0;
 
     for (i=0; i < hash_len; i++ )
         H_xor[i] = H_N[i] ^ H_g[i];
@@ -554,12 +592,12 @@ static void calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char * 
 #else
     hash_update( alg, ctx, K, hash_len );
 #endif
-    hash_final( alg, ctx, dest, &dest_len );
+    int ok = hash_final( alg, ctx, dest, &dest_len );
     hash_destroy ( ctx);
-    
+    return ok;
 }
 
-static void calculate_H_AMK( SRP_HashAlgorithm alg, unsigned char *dest, const BIGNUM * A, const unsigned char * M, const unsigned char * K )
+static int calculate_H_AMK( SRP_HashAlgorithm alg, unsigned char *dest, const BIGNUM * A, const unsigned char * M, const unsigned char * K )
 {
     HashCTX_t *ctx;
     unsigned int dest_len;
@@ -573,8 +611,9 @@ static void calculate_H_AMK( SRP_HashAlgorithm alg, unsigned char *dest, const B
 #else
     hash_update( alg, ctx, K, hash_length(alg) );
 #endif
-    hash_final( alg, ctx, dest, &dest_len );
+    int ok = hash_final( alg, ctx, dest, &dest_len );
     hash_destroy ( ctx);
+    return ok;
 }
 
 
@@ -640,34 +679,51 @@ void srp_create_salted_verification_key( SRP_HashAlgorithm alg,
     BN_CTX     * ctx = BN_CTX_new();
     NGConstant * ng  = new_ng( ng_type, n_hex, g_hex );
 
+    *len_s   = 0;
+    *bytes_s = 0;
+    *len_v   = 0;
+    *bytes_v = 0;
+
     if( !s || !v || !ctx || !ng )
        goto cleanup_and_exit;
 
     init_random(); /* Only happens once */
 
+    /* GlassOS: the top bit is set, so that the salt never begins with a zero byte. The number is hashed without such a
+     * byte, here and in calculate_M, but the client hashes the bytes it was sent. */
 #ifdef APPLE_VARIANT  //use a 16 byte salt
-    BN_rand(s, 128, -1, 0);
+    if (!BN_rand(s, 128, 0, 0))
+       goto cleanup_and_exit;
 #else
-    BN_rand(s, 32, -1, 0);
+    if (!BN_rand(s, 32, 0, 0))
+       goto cleanup_and_exit;
 #endif    
     x = calculate_x( alg, s, username, password, len_password );
 
     if( !x )
        goto cleanup_and_exit;
 
-    BN_mod_exp(v, ng->g, x, ng->N, ctx);
+    if (!BN_mod_exp(v, ng->g, x, ng->N, ctx))
+       goto cleanup_and_exit;
 
+    /* GlassOS: the verifier is padded to the length of N (it stays on this side) */
     *len_s   = BN_num_bytes(s);
-    *len_v   = BN_num_bytes(v);
+    *len_v   = BN_num_bytes(ng->N);
 
     *bytes_s = (const unsigned char *) malloc( *len_s );
     *bytes_v = (const unsigned char *) malloc( *len_v );
 
-    if (!bytes_s || !bytes_v)
-       goto cleanup_and_exit;
-
-    BN_bn2bin(s, (unsigned char *) *bytes_s);
-    BN_bn2bin(v, (unsigned char *) *bytes_v);
+    if (!*bytes_s || !*bytes_v ||
+        BN_bn2bin(s, (unsigned char *) *bytes_s) != *len_s ||
+        BN_bn2binpad(v, (unsigned char *) *bytes_v, *len_v) != *len_v)
+    {
+       free( (void *) *bytes_s );
+       free( (void *) *bytes_v );
+       *len_s   = 0;
+       *bytes_s = 0;
+       *len_v   = 0;
+       *bytes_v = 0;
+    }
 
  cleanup_and_exit:
     delete_ng( ng );
@@ -692,7 +748,7 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
   BIGNUM             *tmp1 = BN_new();
   BIGNUM             *tmp2 = BN_new();
   BIGNUM             *B    = BN_new();
-  BIGNUM             *b    = BN_new();
+  BIGNUM             *b    = BN_bin2bn(bytes_b, len_b, NULL);
   BIGNUM             *k    = 0;
   BN_CTX             *ctx  = BN_CTX_new();
   NGConstant         *ng   = new_ng( ng_type, n_hex, g_hex );
@@ -703,8 +759,6 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
   if( !v || !B || !b || !tmp1 || !tmp2 || !ctx || !ng )
     goto cleanup_and_exit;
 
-  b = BN_bin2bn(bytes_b, len_b, NULL);
-  
   if (rfc5054_compat)
     k = H_nn_rfc5054(alg, ng->N, ng->N, ng->g);
   else
@@ -716,22 +770,25 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
   /* B = kv + g^b */
   if (rfc5054_compat)
     {
-      BN_mod_mul(tmp1, k, v, ng->N, ctx);
-      BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
-      BN_mod_add(B, tmp1, tmp2, ng->N, ctx);
+      if (!BN_mod_mul(tmp1, k, v, ng->N, ctx) ||
+          !BN_mod_exp(tmp2, ng->g, b, ng->N, ctx) ||
+          !BN_mod_add(B, tmp1, tmp2, ng->N, ctx))
+        goto cleanup_and_exit;
     }
   else
     {
-      BN_mul(tmp1, k, v, ctx);
-      BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
-      BN_add(B, tmp1, tmp2);
+      if (!BN_mul(tmp1, k, v, ctx) ||
+          !BN_mod_exp(tmp2, ng->g, b, ng->N, ctx) ||
+          !BN_add(B, tmp1, tmp2))
+        goto cleanup_and_exit;
     }
 
-  *len_B   = BN_num_bytes(B);
-  *bytes_B = (const unsigned char *)malloc( *len_B );
-   BN_bn2bin( B, (unsigned char *) *bytes_B );  
+  *bytes_B = (const unsigned char *)malloc( BN_num_bytes(B) );
+  if (*bytes_B)
+    *len_B = BN_bn2bin( B, (unsigned char *) *bytes_B );
 
  cleanup_and_exit:
+   delete_ng( ng );
    BN_free(v);
    if (k) BN_free(k);
    BN_free(B);
@@ -763,7 +820,11 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
     BIGNUM             *u    = 0;
     BIGNUM             *B    = BN_new();
     BIGNUM             *S    = BN_new();
+#ifdef APPLE_VARIANT
+    BIGNUM             *b    = (len_b && bytes_b) ? BN_bin2bn(bytes_b, len_b, NULL) : BN_new();
+#else
     BIGNUM             *b    = BN_new();
+#endif
     BIGNUM             *k    = 0;
     BIGNUM             *tmp1 = BN_new();
     BIGNUM             *tmp2 = BN_new();
@@ -771,6 +832,7 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
     int                 ulen = strlen(username) + 1;
     NGConstant         *ng   = new_ng( ng_type, n_hex, g_hex );
     struct SRPVerifier *ver  = 0;
+    int                 ok   = 0;   /* GlassOS: whether every step worked; if not, everything is freed at the end */
 
     *len_B   = 0;
     *bytes_B = 0;
@@ -778,7 +840,7 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
     if( !s || !v || !A || !B || !S || !b || !tmp1 || !tmp2 || !ctx || !ng )
        goto cleanup_and_exit;
 
-    ver = (struct SRPVerifier *) malloc( sizeof(struct SRPVerifier) );
+    ver = (struct SRPVerifier *) calloc( 1, sizeof(struct SRPVerifier) );
 
     if (!ver)
        goto cleanup_and_exit;
@@ -788,13 +850,10 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
     ver->username = (char *) malloc( ulen );
     ver->hash_alg = alg;
     ver->ng       = ng;
+    ng            = 0;   /* srp_verifier_delete frees it with ver */
 
     if (!ver->username)
-    {
-       free(ver);
-       ver = 0;
        goto cleanup_and_exit;
-    }
 
     memcpy( (char*)ver->username, username, ulen );
 
@@ -802,91 +861,78 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
     ver->rfc5054 = rfc5054_compat;
 
     /* SRP-6a safety check */
-    BN_mod(tmp1, A, ng->N, ctx);
-    if ( !BN_is_zero(tmp1) )
+    if ( !BN_mod(tmp1, A, ver->ng->N, ctx) || BN_is_zero(tmp1) )
+       goto cleanup_and_exit;
+
+#ifdef APPLE_VARIANT
+    if ( !len_b || !bytes_b)
+#endif
+       if ( !BN_rand(b, 256, -1, 0) )
+          goto cleanup_and_exit;
+
+    if (rfc5054_compat)
+       k = H_nn_rfc5054(alg, ver->ng->N, ver->ng->N, ver->ng->g);
+    else
+       k = H_nn_orig(alg, ver->ng->N, ver->ng->g);
+
+    if(!k)
+       goto cleanup_and_exit;
+
+    /* B = kv + g^b */
+    if (rfc5054_compat)
     {
-#ifdef APPLE_VARIANT
-       if ( !len_b || !bytes_b) {
-#endif
-       BN_rand(b, 256, -1, 0);
-#ifdef APPLE_VARIANT
-       } else {
-           b = BN_bin2bn(bytes_b, len_b, NULL);
-       }
-#endif
-
-       if (rfc5054_compat)
-          k = H_nn_rfc5054(alg, ng->N, ng->N, ng->g);
-       else
-          k = H_nn_orig(alg, ng->N, ng->g);
-
-       if(!k)
-       {
-          free(ver);
-          ver = 0;
+       if ( !BN_mod_mul(tmp1, k, v, ver->ng->N, ctx) ||
+            !BN_mod_exp(tmp2, ver->ng->g, b, ver->ng->N, ctx) ||
+            !BN_mod_add(B, tmp1, tmp2, ver->ng->N, ctx) )
           goto cleanup_and_exit;
-       }
-
-       /* B = kv + g^b */
-       if (rfc5054_compat)
-       {
-          BN_mod_mul(tmp1, k, v, ng->N, ctx);
-          BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
-          BN_mod_add(B, tmp1, tmp2, ng->N, ctx);
-       }
-       else
-       {
-          BN_mul(tmp1, k, v, ctx);
-          BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
-          BN_add(B, tmp1, tmp2);
-       }
-
-       if (rfc5054_compat)
-          u = H_nn_rfc5054(alg, ng->N, A, B);
-       else
-          u = H_nn_orig(alg, A, B);
-
-       if(!u)
-       {
-          free(ver);
-          ver = 0;
+    }
+    else
+    {
+       if ( !BN_mul(tmp1, k, v, ctx) ||
+            !BN_mod_exp(tmp2, ver->ng->g, b, ver->ng->N, ctx) ||
+            !BN_add(B, tmp1, tmp2) )
           goto cleanup_and_exit;
-       }
-
-       /* S = (A *(v^u)) ^ b */
-       BN_mod_exp(tmp1, v, u, ng->N, ctx);
-       BN_mul(tmp2, A, tmp1, ctx);
-       BN_mod_exp(S, tmp2, b, ng->N, ctx);
-
-#ifdef APPLE_VARIANT
-       hash_session_key(alg, S, ver->session_key);
-#else
-       hash_num(alg, S, ver->session_key);
-#endif
-       calculate_M( alg, ng, ver->M, username, s, A, B, ver->session_key );
-       calculate_H_AMK( alg, ver->H_AMK, A, ver->M, ver->session_key );
-
-       *len_B   = BN_num_bytes(B);
-       *bytes_B = (const unsigned char *)malloc( *len_B );
-
-       if( !((const unsigned char *)*bytes_B) )
-       {
-          free( (void*) ver->username );
-          free( ver );
-          ver = 0;
-          *len_B = 0;
-          goto cleanup_and_exit;
-       }
-
-       BN_bn2bin( B, (unsigned char *) *bytes_B );
-
-       ver->bytes_B = *bytes_B;
-    } else {
-       free(ver);
-       ver = 0;
     }
 
+    if (rfc5054_compat)
+       u = H_nn_rfc5054(alg, ver->ng->N, A, B);
+    else
+       u = H_nn_orig(alg, A, B);
+
+    if(!u)
+       goto cleanup_and_exit;
+
+    /* S = (A *(v^u)) ^ b */
+    if ( !BN_mod_exp(tmp1, v, u, ver->ng->N, ctx) ||
+         !BN_mul(tmp2, A, tmp1, ctx) ||
+         !BN_mod_exp(S, tmp2, b, ver->ng->N, ctx) )
+       goto cleanup_and_exit;
+
+#ifdef APPLE_VARIANT
+    if ( !hash_session_key(alg, S, ver->session_key) )
+#else
+    if ( !hash_num(alg, S, ver->session_key) )
+#endif
+       goto cleanup_and_exit;
+    if ( !calculate_M( alg, ver->ng, ver->M, username, s, A, B, ver->session_key ) ||
+         !calculate_H_AMK( alg, ver->H_AMK, A, ver->M, ver->session_key ) )
+       goto cleanup_and_exit;
+
+    ver->bytes_B = (const unsigned char *)malloc( BN_num_bytes(B) );
+    if ( !ver->bytes_B )
+       goto cleanup_and_exit;
+
+    *len_B   = BN_bn2bin( B, (unsigned char *) ver->bytes_B );
+    *bytes_B = ver->bytes_B;
+    ok = 1;
+
  cleanup_and_exit:
+    if (!ok)
+    {
+       srp_verifier_delete( ver );
+       ver = 0;
+    }
+    delete_ng( ng );
     BN_free(s);
     BN_free(v);
     BN_free(A);

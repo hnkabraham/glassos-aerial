@@ -1,0 +1,660 @@
+diff --git a/lib/pairing.c b/lib/pairing.c
+index e983100..7d53dd1 100644
+--- a/lib/pairing.c
++++ b/lib/pairing.c
+@@ -517,8 +517,10 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
+         return -2;
+     }
+ 
+-    get_random_bytes(session->srp->private_key, SRP_PRIVATE_KEY_SIZE);
+-    
++    if (get_random_bytes(session->srp->private_key, SRP_PRIVATE_KEY_SIZE) < 1) {
++        return -4;
++    }
++
+     const unsigned char *srp_b = session->srp->private_key;
+     unsigned char * srp_B = NULL;
+     unsigned char * srp_s = NULL;
+@@ -532,12 +534,17 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
+                                        (const unsigned char **) &srp_s, &len_s,
+                                        (const unsigned char **) &srp_v, &len_v,
+                                        NULL, NULL);
+-    if (len_s != SRP_SALT_SIZE || len_v != SRP_VERIFIER_SIZE) {
++    /* GlassOS: both now always have their full length, see srp_create_salted_verification_key */
++    if (!srp_s || !srp_v || len_s != SRP_SALT_SIZE || len_v != SRP_VERIFIER_SIZE) {
++        free (srp_s);
++        free (srp_v);
+         return -3;
+     }
+ 
+     memcpy(session->srp->salt, srp_s, SRP_SALT_SIZE);
+     memcpy(session->srp->verifier, srp_v, SRP_VERIFIER_SIZE);
++    free (srp_s);
++    srp_s = NULL;
+ 
+     *salt = (char *) session->srp->salt;
+     *len_salt = len_s;
+@@ -547,7 +554,12 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
+                                     srp_b, len_b,
+                                     (const unsigned char **) &srp_B, &len_B,
+                                     NULL, NULL, 1);
++    free (srp_v);
++    if (!srp_B) {
++        return -5;
++    }
+ 
++    /* GlassOS: the caller must free pk */
+     *pk = (char *) srp_B;
+     *len_pk = len_B;
+ 
+@@ -558,6 +570,9 @@ int
+ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigned char *A,
+                     int len_A, unsigned char *proof, int client_proof_len, int proof_len) {
+     int authenticated  = 0;
++    if (!session->srp) {
++        return -1;
++    }
+     const unsigned char *B =  NULL;
+     const unsigned char *b = session->srp->private_key;
+     int len_b = SRP_PRIVATE_KEY_SIZE;
+@@ -590,6 +605,7 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
+     }
+     session_key = srp_verifier_get_session_key(verifier, &len_K);
+     if (len_K != SRP_SESSION_KEY_SIZE) {
++        srp_verifier_delete(verifier);
+         return -2;
+     }
+     memcpy(session->srp->session_key, session_key, len_K);
+@@ -603,6 +619,9 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+     unsigned char aesKey[16] = {0}, aesIV[16] = {0};
+     unsigned char hash[SHA512_DIGEST_LENGTH] = {0};
+     unsigned char pk[ED25519_KEY_SIZE] = {0};
++    if (!session->srp) {
++        return -1;
++    }
+     /* decrypt client epk to get client pk, authenticate with auth_tag*/ 
+ 
+     const char *salt = "Pair-Setup-AES-Key";
+@@ -628,9 +647,9 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+ 
+     /* decrypt client epk to authenticate client using auth_tag */
+     int pk_len_client  = gcm_decrypt(epk, ED25519_KEY_SIZE, pk, aesKey, aesIV, auth_tag);
+-    if (pk_len_client <= 0) {
++    if (pk_len_client != ED25519_KEY_SIZE) {
+        /* authentication failed */
+-         return pk_len_client;
++         return -1;
+     }
+ 
+     /* success, from server viewpoint */
+@@ -651,7 +670,9 @@ void get_pairing_session_client_data(pairing_session_t *session, char **username
+     *username = session->username;
+     if (session->pair_setup) {
+       *client_pk64 = (char *) calloc(len64, sizeof(char));
++      if (*client_pk64) {
+         pk_to_base64(session->client_pk, ED25519_KEY_SIZE, *client_pk64, len64);
++      }
+     } else {
+         *client_pk64 = NULL;
+     }
+@@ -660,5 +681,7 @@ void get_pairing_session_client_data(pairing_session_t *session, char **username
+ void ed25519_pk_to_base64(const unsigned char *pk, char  **pk64) {
+     int len64 = 4 * (1 + (ED25519_KEY_SIZE / 3)) + 1;
+     *pk64 = (char *) calloc(len64, sizeof(char));
+-    pk_to_base64(pk, ED25519_KEY_SIZE, *pk64, len64);
++    if (*pk64) {
++        pk_to_base64(pk, ED25519_KEY_SIZE, *pk64, len64);
++    }
+ }
+diff --git a/lib/pairing.h b/lib/pairing.h
+index cdb1374..2576c8e 100644
+--- a/lib/pairing.h
++++ b/lib/pairing.h
+@@ -11,6 +11,10 @@
+  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  *  Lesser General Public License for more details.
++ *
++ *===================================================================
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ #include "crypto.h"
+@@ -29,6 +33,7 @@
+ #define SRP_SHA SRP_SHA1
+ #define SRP_NG SRP_NG_2048
+ #define SRP_M2_SIZE 64
++#define SRP_PROOF_SIZE 20 /* GlassOS: of SRP_SHA */
+ #define SRP_PRIVATE_KEY_SIZE 32
+ #define GCM_AUTHTAG_SIZE 16
+ #define SHA512_KEY_LENGTH 64
+diff --git a/lib/raop.c b/lib/raop.c
+index 1abeead..bd19f4c 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -83,6 +83,8 @@ struct raop_s {
+     /* GlassOS: wrong pair-setup-pin codes in this run, and when the next attempt may start (CLOCK_MONOTONIC ns) */
+     unsigned int pin_failures;
+     uint64_t pin_retry_ns;
++    /* GlassOS: counts the codes that replaced this run's fixed PIN, so that a pairing begun with an older one ends */
++    unsigned int pin_renewals;
+   
+      /* public key as string */
+     char pk_str[2*ED25519_KEY_SIZE + 1];
+@@ -128,6 +130,13 @@ struct raop_conn_s {
+     bool have_active_remote;
+     /* GlassOS: how far pair-setup-pin got on this connection: 0 not started, 1 user created, 2 proof accepted */
+     unsigned char pin_step;
++    /* GlassOS: raop->pin_renewals when pair-setup-pin began here */
++    unsigned int pin_renewals;
++    /* GlassOS: with use_pin, whether this sender is paired: it gave the PIN on this connection, or pair-verify proved
++     * that it holds the key of a registered client. Once true it stays true. */
++    bool authorized;
++    /* GlassOS: whether the key sent in step 1 of the current pair-verify is a registered one */
++    bool verify_registered;
+ };
+ typedef struct raop_conn_s raop_conn_t;
+ 
+@@ -195,6 +204,23 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
+     return conn;
+ }
+ 
++/* GlassOS: what a sender may ask for before it is paired, when the receiver requires the PIN */
++static bool
++request_needs_no_pin(const char *method, const char *url, const char *protocol) {
++    if (strcmp(protocol, "RTSP/1.0")) {
++        return false;
++    }
++    if (!strcmp(method, "OPTIONS")) {
++        return true;
++    }
++    if (!strcmp(method, "GET")) {
++        return strstr(url, "/info") != NULL;
++    }
++    return !strcmp(method, "POST") &&
++        (!strcmp(url, "/pair-pin-start") || !strcmp(url, "/pair-setup-pin") || !strcmp(url, "/pair-setup") ||
++         !strcmp(url, "/pair-verify") || !strcmp(url, "/feedback"));
++}
++
+ static void
+ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     char *response_data = NULL;
+@@ -276,16 +302,29 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     const char *host = http_request_get_header(request, "Host");
+     hls_request =  (host && !cseq && !client_session_id);
+ 
++    /* GlassOS: with a PIN, a sender that is not paired yet gets no further than pairing, and has no effect on the
++     * others: its connection stays unclassified, so it neither counts as a client nor takes over from one. The first
++     * request after pairing does both. */
++    bool authorized = (!raop->use_pin || conn->authorized);
++    if (!authorized && !request_needs_no_pin(method, url, protocol)) {
++        logger_log(raop->logger, LOGGER_ERR, "rejecting %s %s: this client has not given the PIN", method, url);
++        *response = http_response_create();
++        http_response_init(*response, protocol, 470, "Client Authentication Failure");
++        goto finish;
++    }
++
+     if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
+         if (cseq || ble) {
+             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
+                 char ipaddr[40] = { '\0' };
+                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
+                 if (httpd_nohold(raop->httpd) && !ble) {
+-                    logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
+-                    httpd_remove_known_connections(raop->httpd);
+-                    if (raop->callbacks.video_reset) {
+-                        raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
++                    if (authorized) {
++                        logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);
++                        httpd_remove_known_connections(raop->httpd);
++                        if (raop->callbacks.video_reset) {
++                            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
++                        }
+                     }
+                 } else {
+                     logger_log(raop->logger, LOGGER_WARNING, "rejecting new connection request from %s", ipaddr);
+@@ -294,9 +333,13 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                     goto finish;
+                 }
+             }
+-            logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
+-            httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
+-            conn->connection_type = CONNECTION_TYPE_RAOP;
++            if (authorized) {
++                logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
++                httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
++                conn->connection_type = CONNECTION_TYPE_RAOP;
++            }
++        } else if (!authorized) {
++            /* GlassOS: a request that needs no PIN: left unclassified */
+         } else if (client_session_id) {
+             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type AirPlay", ptr);            
+             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
+@@ -346,7 +389,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+ 	    http_response_add_header(*response, "Audio-Jack-Status", "connected; type=digital");
+     }
+ 
+-    if (!conn->have_active_remote) {
++    if (authorized && !conn->have_active_remote) {
+         const char *active_remote = http_request_get_header(request, "Active-Remote");
+         if (active_remote) {
+             conn->have_active_remote = true;
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index 9e5dc17..4265b15 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -264,10 +264,12 @@ raop_handler_pairpinstart(raop_conn_t *conn,
+     } else {
+         pin_4 = random_pin();
+         if (pin_4 < 0) {
++            /* GlassOS: no code to show, so no pairing */
+             logger_log(raop->logger, LOGGER_ERR, "Failed to generate random pin");
+-        } else {
+-            raop->pin = (unsigned short) pin_4 % 10000;
++            http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
++            return;
+         }
++        raop->pin = (unsigned short) pin_4 % 10000;
+     }
+     char pin[6] = { '\0' };
+     snprintf(pin, 5, "%04u", pin_4);
+@@ -310,6 +312,7 @@ pin_attempt_failed(raop_t *raop) {
+             return;
+         }
+         raop->pin = (unsigned short) (pin_4 % 10000 + 10000);
++        raop->pin_renewals++;
+         char pin[6] = { '\0' };
+         snprintf(pin, 5, "%04u", (unsigned int) (pin_4 % 10000));
+         logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin: a new code replaces the old one");
+@@ -319,6 +322,22 @@ pin_attempt_failed(raop_t *raop) {
+     }
+ }
+ 
++/* GlassOS: whether pairing must wait after a wrong code */
++static bool
++pin_attempt_refused(raop_t *raop) {
++    uint64_t now = pin_clock_ns();
++    if (now >= raop->pin_retry_ns) {
++        return false;
++    }
++    if (raop->pin_retry_ns == UINT64_MAX) {
++        logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused until the receiver restarts");
++    } else {
++        logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused: %d s left after a wrong code",
++                   (int) ((raop->pin_retry_ns - now) / SECOND_IN_NSECS) + 1);
++    }
++    return true;
++}
++
+ static void
+ raop_handler_pairsetup_pin(raop_conn_t *conn,
+                            http_request_t *request, http_response_t *response,
+@@ -333,8 +352,8 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+     if (request_datalen > 0) {
+         char *header_str= NULL; 
+         http_request_get_header_string(request, &header_str);
+-        logger_log(raop->logger, LOGGER_INFO, "request header: %s", header_str);
+-        data_is_plist = (strstr(header_str,"apple-binary-plist") != NULL);
++        logger_log(raop->logger, LOGGER_INFO, "request header: %s", header_str ? header_str : "");
++        data_is_plist = (header_str && strstr(header_str,"apple-binary-plist") != NULL);
+         free(header_str);
+     }
+     if (!data_is_plist) {
+@@ -355,19 +374,18 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+   
+     if (PLIST_IS_STRING(req_method_node) && PLIST_IS_STRING(req_user_node)) {
+         /* this is the initial pair-setup-pin request */
+-        /* GlassOS: not while a wrong code's wait lasts */
+-        uint64_t now = pin_clock_ns();
+-        if (now < raop->pin_retry_ns) {
+-            if (raop->pin_retry_ns == UINT64_MAX) {
+-                logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused until the receiver restarts");
+-            } else {
+-                logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused: %d s left after a wrong code",
+-                           (int) ((raop->pin_retry_ns - now) / SECOND_IN_NSECS) + 1);
+-            }
++        conn->pin_step = 0;
++        /* GlassOS: not while a wrong code's wait lasts, and not without a code on the screen: 0 stands for none, it
++         * is not the code "0000" */
++        if (pin_attempt_refused(raop)) {
++            plist_free(req_root_node);
++            goto authentication_failed;
++        }
++        if (raop->pin == 0) {
++            logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin without a pair-pin-start");
+             plist_free(req_root_node);
+             goto authentication_failed;
+         }
+-        conn->pin_step = 0;
+         const char *salt = NULL;
+         char pin[6] = { '\0' };
+         const char *pk = NULL;
+@@ -375,15 +393,20 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         char *method = NULL;
+         char *user = NULL;
+         plist_get_string_val(req_method_node, &method);
+-        if (strncmp(method, "pin", strlen (method))) {
+-            logger_log(raop->logger, LOGGER_ERR, "error, required method is \"pin\", client requested \"%s\"", method);
+-            free (method);
++        if (!method || strcmp(method, "pin")) {
++            logger_log(raop->logger, LOGGER_ERR, "error, required method is \"pin\", client requested \"%s\"",
++                       method ? method : "");
++            plist_mem_free(method);
+             plist_free (req_root_node);
+-            return;
++            goto authentication_failed;
+         }
+         plist_mem_free(method);
+         method = NULL;
+         plist_get_string_val(req_user_node, &user);
++        if (!user) {
++            plist_free (req_root_node);
++            goto authentication_failed;
++        }
+         logger_log(raop->logger, LOGGER_INFO, "pair-setup-pin:  device_id = %s", user);
+         snprintf(pin, 6, "%04u", raop->pin % 10000);
+         if (raop->pin < 10000) {
+@@ -401,12 +424,14 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         plist_t res_root_node = plist_new_dict();
+         plist_t res_salt_node = plist_new_data(salt, len_salt);
+         plist_t res_pk_node = plist_new_data(pk, len_pk);
++        free ((char *) pk);
+         plist_dict_set_item(res_root_node, "pk", res_pk_node);	
+         plist_dict_set_item(res_root_node, "salt", res_salt_node);
+         plist_to_bin(res_root_node, response_data, (uint32_t*) response_datalen);
+         plist_free(res_root_node);
+         http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
+         conn->pin_step = 1;
++        conn->pin_renewals = raop->pin_renewals;
+         return;
+     } else if (PLIST_IS_DATA(req_pk_node) && PLIST_IS_DATA(req_proof_node)) {
+         /* this is the second part of pair-setup-pin request */
+@@ -418,6 +443,17 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+             goto authentication_failed;
+         }
+         conn->pin_step = 0;
++        /* GlassOS: the wait after a wrong code is for all connections, also for those that began before it, and a
++         * replaced code is no longer good for any of them */
++        if (conn->pin_renewals != raop->pin_renewals) {
++            logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin: the code was replaced since this pairing began");
++            plist_free(req_root_node);
++            goto authentication_failed;
++        }
++        if (pin_attempt_refused(raop)) {
++            plist_free(req_root_node);
++            goto authentication_failed;
++        }
+         char *client_pk = NULL;
+         char *client_proof = NULL;
+         unsigned char proof[64] = { '\0' };
+@@ -426,8 +462,10 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         uint64_t client_proof_len = 0;
+         plist_get_data_val(req_pk_node, &client_pk, &client_pk_len); 
+         plist_get_data_val(req_proof_node, &client_proof, &client_proof_len);
+-        if (client_proof_len > sizeof(proof)) {
+-            logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client_proof_len %d invalid)", (int) client_proof_len);
++        if (!client_pk || client_pk_len < 1 || client_pk_len > SRP_PK_SIZE ||
++            !client_proof || client_proof_len < SRP_PROOF_SIZE || client_proof_len > sizeof(proof)) {
++            logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client_pk_len %d or client_proof_len %d"
++                       " invalid)", (int) client_pk_len, (int) client_proof_len);
+             free (client_proof);
+             free (client_pk);
+             plist_free(req_root_node);
+@@ -460,7 +498,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+             free (str);
+         }
+         plist_t res_root_node = plist_new_dict();
+-        plist_t res_proof_node = plist_new_data((const char *) proof, 20);
++        plist_t res_proof_node = plist_new_data((const char *) proof, SRP_PROOF_SIZE);
+         plist_dict_set_item(res_root_node, "proof", res_proof_node);	
+         plist_to_bin(res_root_node, response_data, (uint32_t*) response_datalen);
+         plist_free(res_root_node);
+@@ -485,9 +523,19 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         plist_get_data_val(req_epk_node, &client_epk, &client_epk_len); 
+         plist_get_data_val(req_authtag_node, &client_authtag, &client_authtag_len);
+ 
++        if (!client_epk || client_epk_len != ED25519_KEY_SIZE ||
++            !client_authtag || client_authtag_len != GCM_AUTHTAG_SIZE) {
++            logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client_epk_len %d or client_authtag_len %d"
++                       " invalid)", (int) client_epk_len, (int) client_authtag_len);
++            free (client_authtag);
++            free (client_epk);
++            plist_free(req_root_node);
++            goto authentication_failed;
++        }
+         if (logger_debug) {
+             char *str = utils_data_to_string((const unsigned char *) client_epk, client_epk_len, 16);
+             logger_log(raop->logger, LOGGER_DEBUG, "client_epk %d:\n%s\n", (int) client_epk_len, str);
++            free (str);
+             str = utils_data_to_string((const unsigned char *) client_authtag, client_authtag_len, 16);
+             logger_log(raop->logger, LOGGER_DEBUG, "client_authtag  %d:\n%s\n", (int) client_authtag_len, str);
+             free (str);
+@@ -499,13 +547,25 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         free (client_epk);
+         plist_free(req_root_node);
+         ret = srp_confirm_pair_setup(conn->session, raop->pairing, epk, authtag);
+-        if (ret < 0) {
++        if (ret != ED25519_KEY_SIZE) {
+             logger_log(raop->logger, LOGGER_ERR, "pair-pin-setup (step 3): client authentication failed\n");
+             goto authentication_failed;
+         } else {
+             logger_log(raop->logger, LOGGER_DEBUG, "pair-pin-setup success\n");
+         }
+         pairing_session_set_setup_status(conn->session);
++        /* GlassOS: this sender gave the PIN. Its key is registered now, not only at SETUP, because it may go on with
++         * pair-verify on a new connection. */
++        conn->authorized = true;
++        if (raop->callbacks.register_client) {
++            char *client_device_id = NULL;
++            char *client_pk = NULL;
++            get_pairing_session_client_data(conn->session, &client_device_id, &client_pk);
++            if (client_pk) {
++                raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, NULL);
++                free (client_pk);
++            }
++        }
+         plist_t res_root_node = plist_new_dict();
+         plist_t res_epk_node = plist_new_data((const char *) epk, 32);
+         plist_t res_authtag_node = plist_new_data((const char *) authtag, 16);
+@@ -516,6 +576,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
+         http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
+         return;
+     }
++    plist_free(req_root_node);
+  authentication_failed:;
+     http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+ }
+@@ -538,7 +599,10 @@ raop_handler_pairsetup(raop_conn_t *conn,
+     }
+ 
+     pairing_get_public_key(raop->pairing, public_key);
+-    pairing_session_set_setup_status(conn->session);
++    /* GlassOS: this needs no PIN, so with one it changes nothing: pair-verify still looks for a registered client */
++    if (!raop->use_pin) {
++        pairing_session_set_setup_status(conn->session);
++    }
+ 
+     *response_data = calloc(1, sizeof(public_key));
+     if (*response_data) {
+@@ -548,16 +612,30 @@ raop_handler_pairsetup(raop_conn_t *conn,
+     }
+ }
+ 
++/* GlassOS: whether this key is that of a client that gave the PIN before. Without the callback nobody is known. */
++static bool
++client_is_registered(raop_t *raop, const unsigned char *pk)
++{
++    bool registered = false;
++    if (raop->callbacks.check_register) {
++        char *pk64 = NULL;
++        ed25519_pk_to_base64(pk, &pk64);
++        if (pk64) {
++            registered = raop->callbacks.check_register(raop->callbacks.cls, pk64);
++            free (pk64);
++        }
++    }
++    return registered;
++}
++
+ static void
+ raop_handler_pairverify(raop_conn_t *conn,
+                         http_request_t *request, http_response_t *response,
+                         char **response_data, int *response_datalen)
+ {
+     raop_t *raop = conn->raop;
+-    bool register_check = false;  
+     if (pairing_session_check_handshake_status(conn->session)) {
+         pairing_session_set_setup_status(conn->session);
+-        register_check = raop->use_pin;
+     }
+     unsigned char public_key[X25519_KEY_SIZE];
+     unsigned char signature[PAIRING_SIG_SIZE];
+@@ -575,6 +653,12 @@ raop_handler_pairverify(raop_conn_t *conn,
+             logger_log(raop->logger, LOGGER_ERR, "Invalid pair-verify data");
+             return;
+         }
++        /* GlassOS: every step 1 names a key and starts anew: what an earlier one named no longer counts. A client that
++         * is not registered gets the empty answer (which makes it ask for the PIN), unless it gave the PIN already. */
++        conn->verify_registered = raop->use_pin && client_is_registered(raop, data + 4 + X25519_KEY_SIZE);
++        if (raop->use_pin && !conn->authorized && !conn->verify_registered) {
++            return;
++        }
+         /* We can fall through these errors, the result will just be garbage... */
+         if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
+             logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
+@@ -585,20 +669,6 @@ raop_handler_pairverify(raop_conn_t *conn,
+         if (pairing_session_get_signature(conn->session, signature)) {
+             logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 signature");
+         }
+-        if (register_check) {
+-            bool registered_client = true;
+-            if (raop->callbacks.check_register) {
+-                const unsigned char *pk = data + 4 + X25519_KEY_SIZE;
+-                char *pk64 = NULL;
+-                ed25519_pk_to_base64(pk, &pk64);
+-                registered_client = raop->callbacks.check_register(raop->callbacks.cls, pk64);
+-                free (pk64);
+-            }
+-
+-            if (!registered_client) {
+-                return;
+-            }
+-        }
+         *response_data = calloc(1, sizeof(public_key) + sizeof(signature));
+         if (*response_data) {
+             http_response_add_header(response, "Content-Type", "application/octet-stream");
+@@ -614,12 +684,18 @@ raop_handler_pairverify(raop_conn_t *conn,
+             return;
+         }
+ 
++        bool registered = conn->verify_registered;
++        conn->verify_registered = false;
+         if (pairing_session_finish(conn->session, data + 4)) {
+             logger_log(raop->logger, LOGGER_ERR, "Incorrect pair-verify signature");
+             http_response_set_disconnect(response, 1);
+             return;
+         }
+         logger_log(raop->logger, LOGGER_DEBUG, "pair-verify: signature is verified");	    
++        /* GlassOS: the signature is by the key that step 1 of this handshake named */
++        if (registered) {
++            conn->authorized = true;
++        }
+         http_response_add_header(response, "Content-Type", "application/octet-stream");
+         break;
+     }
+@@ -843,8 +919,8 @@ raop_handler_setup(raop_conn_t *conn,
+             get_pairing_session_client_data(conn->session, &client_device_id, &client_pk);
+             if (client_pk && !strcmp(deviceID, client_device_id)) { 
+                 raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, name); 
+-                free (client_pk);
+             }
++            free (client_pk);
+         }
+         plist_mem_free(deviceID);
+         deviceID = NULL;
+@@ -1287,6 +1363,10 @@ raop_handler_feedback(raop_conn_t *conn,
+ {
+     raop_t *raop = conn->raop;
+     logger_log(raop->logger, LOGGER_DEBUG, "raop_handler_feedback");
++    /* GlassOS: a sender may ask this while its user types the PIN: it gets its answer, but is no client yet */
++    if (raop->use_pin && !conn->authorized) {
++        return;
++    }
+     /* register receipt of client's "heartbeat" signal  */
+     raop->callbacks.conn_feedback(raop->callbacks.cls);
+ }
+diff --git a/lib/srp.c b/lib/srp.c
+index 7fd752c..7bd066f 100644
+--- a/lib/srp.c
++++ b/lib/srp.c
+@@ -28,6 +28,8 @@
+  *===========================================================================
+  * updated (2023) by fduncanh to replace deprecated openssl SHA* hash functions
+  * modified (2023) by fduncanh for use with Apple's pair-setup-pin protocol
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ #define APPLE_VARIANT
+ #ifdef WIN32
+@@ -640,34 +642,51 @@ void srp_create_salted_verification_key( SRP_HashAlgorithm alg,
+     BN_CTX     * ctx = BN_CTX_new();
+     NGConstant * ng  = new_ng( ng_type, n_hex, g_hex );
+ 
++    *len_s   = 0;
++    *bytes_s = 0;
++    *len_v   = 0;
++    *bytes_v = 0;
++
+     if( !s || !v || !ctx || !ng )
+        goto cleanup_and_exit;
+ 
+     init_random(); /* Only happens once */
+ 
++    /* GlassOS: the top bit is set, so that the salt never begins with a zero byte. The number is hashed without such a
++     * byte, here and in calculate_M, but the client hashes the bytes it was sent. */
+ #ifdef APPLE_VARIANT  //use a 16 byte salt
+-    BN_rand(s, 128, -1, 0);
++    if (!BN_rand(s, 128, 0, 0))
++       goto cleanup_and_exit;
+ #else
+-    BN_rand(s, 32, -1, 0);
++    if (!BN_rand(s, 32, 0, 0))
++       goto cleanup_and_exit;
+ #endif    
+     x = calculate_x( alg, s, username, password, len_password );
+ 
+     if( !x )
+        goto cleanup_and_exit;
+ 
+-    BN_mod_exp(v, ng->g, x, ng->N, ctx);
++    if (!BN_mod_exp(v, ng->g, x, ng->N, ctx))
++       goto cleanup_and_exit;
+ 
++    /* GlassOS: the verifier is padded to the length of N (it stays on this side) */
+     *len_s   = BN_num_bytes(s);
+-    *len_v   = BN_num_bytes(v);
++    *len_v   = BN_num_bytes(ng->N);
+ 
+     *bytes_s = (const unsigned char *) malloc( *len_s );
+     *bytes_v = (const unsigned char *) malloc( *len_v );
+ 
+-    if (!bytes_s || !bytes_v)
+-       goto cleanup_and_exit;
+-
+-    BN_bn2bin(s, (unsigned char *) *bytes_s);
+-    BN_bn2bin(v, (unsigned char *) *bytes_v);
++    if (!*bytes_s || !*bytes_v ||
++        BN_bn2bin(s, (unsigned char *) *bytes_s) != *len_s ||
++        BN_bn2binpad(v, (unsigned char *) *bytes_v, *len_v) != *len_v)
++    {
++       free( (void *) *bytes_s );
++       free( (void *) *bytes_v );
++       *len_s   = 0;
++       *bytes_s = 0;
++       *len_v   = 0;
++       *bytes_v = 0;
++    }
+ 
+  cleanup_and_exit:
+     delete_ng( ng );

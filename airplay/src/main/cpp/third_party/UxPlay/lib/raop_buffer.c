@@ -13,6 +13,8 @@
  *
  *==================================================================
  * modified by fduncanh 2021-2023
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include <stdlib.h>
@@ -34,6 +36,9 @@
 #include "byteutils.h"
 
 #define RAOP_BUFFER_LENGTH 256
+
+/* GlassOS: so many packets in a row from further back than the buffer is long are no late ones: go on from there */
+#define RAOP_BUFFER_RESTART 16
 
 typedef struct {
     /* Data available */
@@ -59,6 +64,7 @@ struct raop_buffer_s {
     int is_empty;
     unsigned short first_seqnum;
     unsigned short last_seqnum;
+    int far_behind;    /* GlassOS: packets in a row from further back than the buffer is long */
 
     /* RTP buffer entries */
     raop_buffer_entry_t entries[RAOP_BUFFER_LENGTH];
@@ -78,6 +84,10 @@ raop_buffer_init(logger_t *logger,
     raop_buffer->logger = logger;
     // Need to be initialized internally
     raop_buffer->aes_ctx = aes_cbc_init(aeskey, aesiv, AES_DECRYPT);
+    if (!raop_buffer->aes_ctx) {
+        free(raop_buffer);
+        return NULL;
+    }
 
     for (int i = 0; i < RAOP_BUFFER_LENGTH; i++) {
         raop_buffer_entry_t *entry = &raop_buffer->entries[i];
@@ -164,7 +174,7 @@ raop_buffer_decrypt(raop_buffer_t *raop_buffer, unsigned char *data, unsigned ch
 }
 
 int
-raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned short datalen, int use_seqnum) {
+raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned short datalen, int use_seqnum, int resent) {
     unsigned char empty_packet_marker[] = { 0x00, 0x68, 0x34, 0x00 };
     assert(raop_buffer);
 
@@ -188,8 +198,15 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
 
     /* If this packet is too late, just skip it */
     if (!raop_buffer->is_empty && seqnum_cmp(seqnum, raop_buffer->first_seqnum) < 0) {
-        return 0;
+        /* GlassOS: after a packet with a wrong number, far ahead, all the right ones look late. Resent ones may well
+         * be: many can come at once, long after they were asked for. */
+        if (resent || seqnum_cmp(seqnum, raop_buffer->first_seqnum - RAOP_BUFFER_LENGTH) >= 0 ||
+            ++raop_buffer->far_behind < RAOP_BUFFER_RESTART) {
+            return 0;
+        }
+        raop_buffer_flush(raop_buffer, seqnum);
     }
+    raop_buffer->far_behind = 0;
 
     /* Check that there is always space in the buffer, otherwise flush */
     if (seqnum_cmp(seqnum, raop_buffer->first_seqnum + RAOP_BUFFER_LENGTH) >= 0) {
@@ -203,15 +220,19 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
         return 0;
     }
 
+    /* GlassOS: without memory the packet is lost, like one that did not arrive */
+    void *payload_data = malloc(payload_size);
+    if (!payload_data) {
+        return -1;
+    }
+
     /* Update the raop_buffer entry header */
     entry->seqnum = seqnum;
     entry->rtp_timestamp = byteutils_get_int_be(data, 4);
     entry->filled = 1;
 
-    entry->payload_data = malloc(payload_size);
-    int decrypt_ret = raop_buffer_decrypt(raop_buffer, data, entry->payload_data, payload_size, &entry->payload_size);
-    assert(decrypt_ret >= 0);
-    assert((int) entry->payload_size <= payload_size);
+    entry->payload_data = payload_data;
+    raop_buffer_decrypt(raop_buffer, data, entry->payload_data, payload_size, &entry->payload_size);
 
     /* Update the raop_buffer seqnums */
     if (raop_buffer->is_empty) {

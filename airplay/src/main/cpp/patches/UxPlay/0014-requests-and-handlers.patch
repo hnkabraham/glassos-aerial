@@ -1,0 +1,4004 @@
+diff --git a/lib/airplay_video.c b/lib/airplay_video.c
+index c230081..1a69830 100644
+--- a/lib/airplay_video.c
++++ b/lib/airplay_video.c
+@@ -24,7 +24,6 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdbool.h>
+-#include <assert.h>
+ #include <pthread.h>
+ #include <time.h>
+ 
+@@ -75,12 +74,13 @@ struct airplay_video_s {
+     bool initial_fetch_complete;
+ };
+ 
++/* GlassOS: this and the functions below return NULL, where they ended the app, if there is no memory */
+ static char *_raw_copy_playlist(const char *s) {
+     size_t len = strlen(s);
+     char *copy = (char *) malloc(len + 1);
+     if (!copy) {
+         printf("Memory allocation failure (playlist_copy)\n");
+-        exit(1);
++        return NULL;
+     }
+     memcpy(copy, s, len);
+     copy[len] = '\0';
+@@ -91,8 +91,6 @@ static char *_raw_copy_playlist(const char *s) {
+ airplay_video_t *airplay_video_init(raop_t *raop, unsigned short http_port, const char *lang) {
+     char uri[] = "http://localhost:";
+     char port[6] = { '\0' };
+-    assert(raop);
+-
+     /* calloc guarantees that the 36-character strings apple_session_id and 
+        playback_uuid are null-terminated */
+     airplay_video_t *airplay_video =  (airplay_video_t *) calloc(1, sizeof(airplay_video_t));
+@@ -106,6 +104,10 @@ airplay_video_t *airplay_video_init(raop_t *raop, unsigned short http_port, cons
+     snprintf(port, sizeof(port), "%u", http_port);
+     size_t len = strlen(uri) + strlen(port);
+     airplay_video->local_uri_prefix = (char *) calloc (len + 1, sizeof(char));
++    if (!airplay_video->local_uri_prefix) {
++        free (airplay_video);
++        return NULL;
++    }
+     strcat(airplay_video->local_uri_prefix, uri);
+     strcat(airplay_video->local_uri_prefix, port);
+ 
+@@ -163,97 +165,54 @@ airplay_video_destroy(airplay_video_t *airplay_video) {
+     airplay_video = NULL;
+ }
+ 
+-void set_apple_session_id(airplay_video_t *airplay_video, const char * apple_session_id, size_t len) {
+-    assert(apple_session_id && len == 36);
+-    char *str = (char *) calloc(len + 1, sizeof(char));
++/* GlassOS: the six setters below had this each, with an exit() when there was no memory, and took for granted that
++ * there is a video. The old value stays if there is no new one. */
++static void replace_string(char **string, const char *value, size_t len) {
++    char *str = value ? (char *) calloc(len + 1, sizeof(char)) : NULL;
+     if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
++        return;
+     }
+-    strncpy(str, apple_session_id, len);
+-    if (airplay_video->apple_session_id) {
+-        free(airplay_video->apple_session_id);
++    strncpy(str, value, len);
++    free(*string);
++    *string = str;
++}
++
++void set_apple_session_id(airplay_video_t *airplay_video, const char *apple_session_id, size_t len) {
++    if (airplay_video) {
++        replace_string(&airplay_video->apple_session_id, apple_session_id, len);
+     }
+-    airplay_video->apple_session_id = str;
+-    str = NULL;
+ }
+ 
+ void set_playback_uuid(airplay_video_t *airplay_video, const char *playback_uuid, size_t len) {
+-    assert(playback_uuid && len == 36);
+-    char *str = (char *) calloc(len + 1, sizeof(char));
+-    if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
+-    }
+-    strncpy(str, playback_uuid, len);
+-    if (airplay_video->playback_uuid) {
+-        free(airplay_video->playback_uuid);
++    if (airplay_video) {
++        replace_string(&airplay_video->playback_uuid, playback_uuid, len);
+     }
+-    airplay_video->playback_uuid = str;
+-    str = NULL;
+ }
+ 
+ void set_uri_prefix(airplay_video_t *airplay_video, const char *uri_prefix, size_t len) {
+-    assert(uri_prefix && len );
+-    char *str = (char *) calloc(len + 1, sizeof(char));
+-    if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
+-    }
+-    strncpy(str, uri_prefix, len);
+-    if (airplay_video->uri_prefix) {
+-        free(airplay_video->uri_prefix);
++    if (airplay_video) {
++        replace_string(&airplay_video->uri_prefix, uri_prefix, len);
+     }
+-    airplay_video->uri_prefix = str;
+-    str = NULL;
+ }
+ 
+-void set_playback_location(airplay_video_t *airplay_video, const char *location, size_t len) {
+-    assert(location && len );
+-    char *str = (char *) calloc(len + 1, sizeof(char));
+-    if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
+-    }
+-    strncpy(str, location, len);
+-    if (airplay_video->playback_location) {
+-        free(airplay_video->playback_location);
++void set_playback_location(airplay_video_t *airplay_video, const char *playback_location, size_t len) {
++    if (airplay_video) {
++        replace_string(&airplay_video->playback_location, playback_location, len);
+     }
+-    airplay_video->playback_location = str;
+-    str = NULL;
+ }
+ 
+ void set_language_name(airplay_video_t *airplay_video, const char *language_name, size_t len) {
+-    assert(language_name && len );
+-    char *str = (char *) calloc(len + 1, sizeof(char));
+-    if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
+-    }
+-    strncpy(str, language_name, len);
+-    if (airplay_video->language_name) {
+-        free(airplay_video->language_name);
++    if (airplay_video) {
++        replace_string(&airplay_video->language_name, language_name, len);
+     }
+-    airplay_video->language_name = str;
+-    str = NULL;
+ }
+ 
+ void set_language_code(airplay_video_t *airplay_video, const char *language_code, size_t len) {
+-    assert(language_code && len );
+-    char *str = (char *) calloc(len + 1, sizeof(char));
+-    if (!str) {
+-        printf("Memory allocation failed (str)\n");
+-        exit(1);
+-    }
+-    strncpy(str, language_code, len);
+-    if (airplay_video->language_code) {
+-        free(airplay_video->language_code);
++    if (airplay_video) {
++        replace_string(&airplay_video->language_code, language_code, len);
+     }
+-    airplay_video->language_code = str;
+-    str = NULL;
+ }
+ 
+-
+ const char *get_apple_session_id(airplay_video_t *airplay_video) {
+     if (!airplay_video || !airplay_video->apple_session_id) {
+         return NULL;
+@@ -360,6 +319,9 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+         return NULL;
+     }
+     language_t *languages = (language_t *) calloc(count + 2, sizeof(language_t));
++    if (!languages) {
++        return NULL;
++    }
+     size_t length = 0;
+     ptr = data;
+     for (int i = 1; i <= count; i++) {
+@@ -392,6 +354,9 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+         }
+ 	    len_name = end - ptr;
+ 	    languages[i].name = (char *) calloc(len_name + 1, sizeof(char));
++	    if (!languages[i].name) {
++            break;
++        }
+ 	    memcpy(languages[i].name, ptr, len_name *sizeof(char));
+ 	    if (!(ptr = strstr(ptr, "LANGUAGE="))) {
+             break;
+@@ -402,7 +367,8 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+         if (!(end = strchr(++ptr,'"'))) {
+             break;
+         }
+-        strncpy(languages[i].code, ptr, end - ptr);
++        /* GlassOS: the client chooses the length */
++        snprintf(languages[i].code, sizeof(languages[i].code), "%.*s", (int) (end - ptr), ptr);
+         if (!(ptr = strchr(ptr,'\n'))) {
+             break;
+         }
+@@ -410,15 +376,20 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+         languages[i].len = (int) (ptr + 1 - languages[i].start);
+ 	    length += languages[i].len;
+     }
+-    assert (count1 == count);
+-    
++    /* GlassOS: here and below, a playlist with another structure is used as it is */
++    if (count1 != count) {
++        goto unexpected;
++    }
++
+     languages[count + 1].start = ++ptr;
+     languages[count + 1].len = strlen(ptr);
+     *languages[count + 1].code = '\0';
+     languages[count + 1].name = NULL;
+ 
+     length += languages[count + 1].len;
+-    assert(length == strlen(data));
++    if (length != strlen(data)) {
++        goto unexpected;
++    }
+     *slices = count + 2;
+ 
+     int copies = 0;
+@@ -429,22 +400,33 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+      }
+ 
+     *language_count = count/copies;
+-    assert(count == *language_count * copies);
++    if (count != *language_count * copies) {
++        goto unexpected;
++    }
+ 
+     /* verify expected structure of language choice information */
+     for (int i = 1; i <= count; i++) {
+   	int j = i - *language_count;
+         if (j > 0) {
+-            assert (!strcmp(languages[i].code, languages[j].code));
++            if (strcmp(languages[i].code, languages[j].code)) {
++                goto unexpected;
++            }
+         }
+     }
+     return languages;
++
++ unexpected:
++    for (int i = 1; i <= count; i++) {
++        free (languages[i].name);
++    }
++    free (languages);
++    *language_count = 0;
++    return NULL;
+ }
+ 
+ char * select_master_playlist_language(airplay_video_t *airplay_video, char *master_playlist) {
+     int language_count, slices;  
+     language_t *languages;
+-    assert(master_playlist);
+     if (!(languages = master_playlist_process_language(master_playlist,
+                                                        &slices, &language_count))) {
+         return master_playlist;
+@@ -455,7 +437,6 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+     char *code = NULL;
+     char *name = NULL;
+ 
+-    assert(airplay_video);
+     printf("%d available languages:\n\n", language_count);
+     int i_default = 1;
+     
+@@ -471,7 +452,6 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+         printf("%2d %-5.5s \"%s\" %s\n",i, languages[i].code, languages[i].name, (languages[i].is_default ? "(DEFAULT)" : ""));
+     }
+     printf("\n");
+-    assert(i_default >= 0);
+ 
+     const char *ptrc = airplay_video->lang;;
+     code = NULL;
+@@ -513,18 +493,9 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+ 
+     /* update stored language code, name if changed */
+     if (name != language_name) {   /* compare addresses */
+-        size_t len = strlen(name);
+-        char *new_language_name = (char *) calloc(len + 1, sizeof(char));
+-        char *new_language_code = (char *) calloc(len + 1, sizeof(char));
+-        if (!new_language_name || !new_language_code) {
+-            printf("Memory allocation failure (new_language_name/code\n");
+-            exit (1);
+-        }
+-        memcpy(new_language_name, name, len);
+-        set_language_name(airplay_video, new_language_name, len);
+-        len = strlen(code);
+-        memcpy(new_language_code, code, len);
+-        set_language_code(airplay_video, new_language_code, len);
++        /* GlassOS: these copy; the copies made here for them were never freed */
++        set_language_name(airplay_video, name, strlen(name));
++        set_language_code(airplay_video, code, strlen(code));
+     }
+     
+     int len = 0;
+@@ -536,7 +507,7 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+     char *new_master_playlist = (char *) calloc(len + 1, sizeof(char));
+ 
+     char *ptr = new_master_playlist;
+-    for (int i = 0; i < slices; i++) {
++    for (int i = 0; ptr && i < slices; i++) {
+         if (strlen(languages[i].code) == 0 || !strcmp(languages[i].code, code)) {
+             strncpy(ptr, languages[i].start, languages[i].len);
+             ptr += languages[i].len;
+@@ -547,6 +518,9 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+         free (languages[i].name);
+     }
+     free (languages);
++    if (!new_master_playlist) {
++        return master_playlist;
++    }
+     free (master_playlist);
+     
+     return new_master_playlist;
+@@ -578,16 +552,23 @@ void destroy_media_data_store(airplay_video_t *airplay_video) {
+         }
+     }
+     free (media_data_store);
++    airplay_video->media_data_store = NULL;
+     airplay_video->num_uri = 0;
+ }
+ 
+ void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, int num_uri) {  
+     pthread_mutex_lock(&airplay_video->media_data_store_lock);
+     destroy_media_data_store(airplay_video);
+-    media_item_t *media_data_store = calloc(num_uri, sizeof(media_item_t));
++    /* GlassOS: a master playlist without any leaves none, not an empty one: get_duration() reads the first item */
++    media_item_t *media_data_store = num_uri > 0 ? calloc(num_uri, sizeof(media_item_t)) : NULL;
+     if (!media_data_store) {
+-        printf("Memory allocation failure (media_data_store)\n");
+-        exit(1);
++        if (num_uri > 0) {
++            printf("Memory allocation failure (media_data_store)\n");
++        }
++        for (int i = 0; i < num_uri; i++) {
++            free (uri_list[i]);
++        }
++        num_uri = 0;
+     }
+     for (int i = 0; i < num_uri; i++) {
+         media_data_store[i].uri = uri_list[i];
+@@ -631,7 +612,7 @@ static int parse_media_playlist(media_item_t *media_item) {
+     while (ptr) {
+         const char *ptr1 = NULL;
+         ptr = strstr(ptr, "#EXT");
+-        if (!ptr || !memcmp(ptr, extinf, strlen(extinf))) {
++        if (!ptr || !strncmp(ptr, extinf, strlen(extinf))) {
+             break;
+         }
+         ptr = strstr(ptr, extx);
+@@ -640,9 +621,9 @@ static int parse_media_playlist(media_item_t *media_item) {
+         }
+         if ((ptr1 = strstr(ptr, playlist_type))) {
+             ptr1 += strlen(playlist_type);
+-            if (!memcmp(ptr1,"VOD", strlen("VOD"))) {
++            if (!strncmp(ptr1,"VOD", strlen("VOD"))) {
+                 media_item->playlist_type = VOD;
+-            } else if (!memcmp(ptr1,"EVENT", strlen("EVENT"))) {
++            } else if (!strncmp(ptr1,"EVENT", strlen("EVENT"))) {
+                 media_item->playlist_type = EVENT;
+             }
+             ptr1 = NULL;
+@@ -677,7 +658,7 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist,
+     /* dont store duplicate media paylists */
+     for (int i = 0; i < num && !media_data_store[num].fetch_pending; i++) {
+         if (strcmp(media_data_store[i].uri, media_data_store[num].uri) == 0) {
+-            if (strcmp(media_data_store[i].playlist, media_playlist) == 0) {
++            if (media_data_store[i].playlist && strcmp(media_data_store[i].playlist, media_playlist) == 0) {
+                 media_data_store[num].num = i;
+                 free (media_playlist);
+                 pthread_mutex_unlock(&airplay_video->media_data_store_lock);
+@@ -779,7 +760,7 @@ int analyze_media_playlist(char *playlist, float *duration, bool *endlist) {
+ /* parse Master Playlist, make table of Media Playlist uri's that it lists */
+ int create_media_uri_table(const char *url_prefix, const char *master_playlist_data,
+                            int datalen, char ***media_uri_table, int *num_uri) {
+-    const char *ptr = strstr(master_playlist_data, url_prefix);
++    const char *ptr = url_prefix ? strstr(master_playlist_data, url_prefix) : NULL;
+     char ** table = NULL;
+     if (ptr == NULL) {
+         return -1;
+@@ -790,7 +771,7 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
+         if (end == NULL) {
+             return 1;
+         }
+-        end += sizeof("m3u8");
++        end += strlen("m3u8");
+         count++;
+         ptr = strstr(end, url_prefix);
+     }
+@@ -809,12 +790,16 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
+         if (end == NULL) {
+             return 0;
+         }
+-        end += sizeof("m3u8");
+-        size_t len = end - ptr - 1;
++        end += strlen("m3u8");
++        size_t len = end - ptr;
+ 	    uri  = (char *) calloc(len + 1, sizeof(char));
+         if (!uri) {
+             printf("Memory allocation failure (uri)\n");
+-            exit(1);
++            while (count > 0) {
++                free (table[--count]);
++            }
++            free (table);
++            return -1;
+         }
+ 	    memcpy(uri , ptr, len);
+         table[count] = uri;
+@@ -831,25 +816,28 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
+ /* Adjust uri prefixes in the Master Playlist, for sending to the Media Player */
+ char *adjust_master_playlist (char *fcup_response_data, int fcup_response_datalen,
+                               const char *uri_prefix, char *uri_local_prefix) {
++    /* GlassOS: nothing was copied if there was nothing to replace */
++    if (!uri_prefix || !*uri_prefix || !uri_local_prefix || !strstr(fcup_response_data, uri_prefix)) {
++        return _raw_copy_playlist(fcup_response_data);
++    }
+     size_t uri_prefix_len = strlen(uri_prefix);
+     size_t uri_local_prefix_len = strlen(uri_local_prefix);
+     int counter = 0;
+     char *ptr = strstr(fcup_response_data, uri_prefix);
+     while (ptr != NULL) {
+         counter++;
+-        ptr++;
++        ptr += uri_prefix_len;   /* GlassOS: as below, or the size is wrong when a prefix overlaps itself */
+         ptr = strstr(ptr, uri_prefix);
+     }
+ 
+     size_t len = uri_local_prefix_len - uri_prefix_len;
+     len *= counter;
+     len += fcup_response_datalen;
+-    int byte_count = 0;
+     int new_len = (int) len;
+     char *new_master = (char *) malloc(new_len + 1);
+     if (!new_master) {
+         printf("Memory allocation failure (new_master)\n");
+-        exit(1);
++        return NULL;
+     }
+     new_master[new_len] = '\0';
+     char *first = fcup_response_data;
+@@ -860,21 +848,17 @@ char *adjust_master_playlist (char *fcup_response_data, int fcup_response_datale
+         counter++;
+         len = last - first;
+         memcpy(new, first, len);
+-        byte_count += len;
+         first = last + uri_prefix_len;
+         new += len;
+         memcpy(new, uri_local_prefix, uri_local_prefix_len);
+-        byte_count += uri_local_prefix_len;
+         new += uri_local_prefix_len;
+         last = strstr(last + uri_prefix_len, uri_prefix);
+         if (last  == NULL) {
+             len = fcup_response_data  + fcup_response_datalen  - first;
+             memcpy(new, first, len);
+-            byte_count += len;
+             break;
+         }
+     }
+-    assert(byte_count == new_len); 
+     return new_master;
+ }
+ 
+@@ -887,7 +871,7 @@ static char *_quoted_field(const char *hay, const char *key, size_t *len) {
+     if (!end) return NULL;
+     *len = end - begin;
+     char *val = (char *) calloc(*len + 1, sizeof(char));
+-    assert(val);
++    if (!val) return NULL;
+     memcpy(val, begin, *len);
+     return val;
+ }
+@@ -934,7 +918,12 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+         params_size = (int *)  calloc(nparams, sizeof(int));     //must free
+         if (!params_start || !params_size) {
+             printf("Memory allocation failure (params_start/size)\n");
+-            exit(1);
++            free (params_start);
++            free (params_size);
++            free (prefix);
++            free (base_uri);
++            free (params);
++            return NULL;
+         }
+         ptr = params;
+         for (int i = 0; i < nparams; i++) {
+@@ -965,7 +954,12 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+     char * new_playlist = (char *) malloc(new_len + 1);
+     if (!new_playlist) {
+         printf("Memory allocation failure (new_playlist)\n");
+-        exit(1);
++        free (params_start);
++        free (params_size);
++        free (prefix);
++        free (base_uri);
++        free (params);
++        return NULL;
+     }
+     new_playlist[new_len] = '\0';
+     const char *old_pos = media_playlist;
+@@ -1053,8 +1047,6 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
+     old_pos += len;
+ 
+     new_playlist[byte_count] = '\0';
+-    assert(byte_count <= (int) new_len);
+-
+     free (prefix);
+     free (base_uri);
+     free (params);
+diff --git a/lib/crypto.c b/lib/crypto.c
+index 762c648..bed2197 100644
+--- a/lib/crypto.c
++++ b/lib/crypto.c
+@@ -19,6 +19,8 @@
+  *
+  *===================================================================
+  * modified by fduncanh 2021-2022
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ #include "crypto.h"
+@@ -28,7 +30,6 @@
+ #include <openssl/rand.h>
+ #include <openssl/pem.h>
+ 
+-#include <assert.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdbool.h>
+@@ -45,34 +46,40 @@ struct aes_ctx_s {
+     uint8_t block_offset;
+ };
+ 
+-uint8_t waste[AES_128_BLOCK_SIZE];
+-
+ // Common AES utilities
+ 
+-void handle_error(const char* location) {
++/* GlassOS: reports the error and no longer ends the program: a sender chooses much of what comes here. Every function
++ * says whether it worked: int ones return 0 and -1 (unless noted), those that make something return NULL. They take a
++ * NULL context as one more failure, so that a caller may check only at the end. */
++static int handle_error(const char* location) {
+     long error = ERR_get_error();
+     const char* error_str = ERR_error_string(error, NULL);
+     fprintf(stderr, "Crypto error at %s: %s\n", location, error_str);
+-    exit(EXIT_FAILURE);
++    return -1;
+ }
+ 
+-aes_ctx_t *aes_init(const uint8_t *key, const uint8_t *iv, const EVP_CIPHER *type, aes_direction_t direction) {
++static void aes_destroy(aes_ctx_t *ctx);
++
++static aes_ctx_t *aes_init(const uint8_t *key, const uint8_t *iv, const EVP_CIPHER *type, aes_direction_t direction) {
+     aes_ctx_t *ctx = malloc(sizeof(aes_ctx_t));
+-    assert(ctx != NULL);
++    if (!ctx) {
++        return NULL;
++    }
+     ctx->cipher_ctx = EVP_CIPHER_CTX_new();
+-    assert(ctx->cipher_ctx != NULL);
++    if (!ctx->cipher_ctx) {
++        handle_error(__func__);
++        free(ctx);
++        return NULL;
++    }
+ 
+     ctx->block_offset = 0;
+     ctx->direction = direction;
+ 
+-    if (direction == AES_ENCRYPT) {
+-        if (!EVP_EncryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
+-            handle_error(__func__);
+-        }
+-    } else {
+-        if (!EVP_DecryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
+-            handle_error(__func__);
+-        }
++    if (!(direction == AES_ENCRYPT ? EVP_EncryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv) :
++          EVP_DecryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv))) {
++        handle_error(__func__);
++        aes_destroy(ctx);
++        return NULL;
+     }
+ 
+     memcpy(ctx->key, key, AES_128_BLOCK_SIZE);
+@@ -81,59 +88,69 @@ aes_ctx_t *aes_init(const uint8_t *key, const uint8_t *iv, const EVP_CIPHER *typ
+     return ctx;
+ }
+ 
+-void aes_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
++static int aes_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
++    if (!ctx || in_len < 0) {
++        return -1;
++    }
+     int out_len_e = 0;
+     if (!EVP_EncryptUpdate(ctx->cipher_ctx, out, &out_len_e, in, in_len)) {
+-        handle_error(__func__);
++        return handle_error(__func__);
+     }
+     int out_len_f = in_len - out_len_e;
+     if (!EVP_EncryptFinal_ex(ctx->cipher_ctx, out + out_len_e, &out_len_f)) {
+-        handle_error(__func__);
++        return handle_error(__func__);
+     }
+-    assert(out_len_e + out_len_f <= in_len);
++    return 0;
+ }
+ 
+-void aes_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
++static int aes_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
++    if (!ctx || in_len < 0) {
++        return -1;
++    }
+     int out_len_d = 0;
+     if (!EVP_DecryptUpdate(ctx->cipher_ctx, out, &out_len_d, in, in_len)) {
+-        handle_error(__func__);
++        return handle_error(__func__);
+     }
+     int out_len_f = in_len - out_len_d;
+     if (!EVP_DecryptFinal_ex(ctx->cipher_ctx, out + out_len_d, &out_len_f)) {
+-        handle_error(__func__);
++        return handle_error(__func__);
+     }
+-    assert(out_len_f + out_len_d <= in_len);
++    return 0;
+ }
+ 
+-void aes_destroy(aes_ctx_t *ctx) {
++static void aes_destroy(aes_ctx_t *ctx) {
+     if (ctx) {
+         EVP_CIPHER_CTX_free(ctx->cipher_ctx);
+         free(ctx);
+     }
+ }
+ 
+-void aes_reset(aes_ctx_t *ctx, const EVP_CIPHER *type, aes_direction_t direction) {
++static int aes_reset(aes_ctx_t *ctx, const EVP_CIPHER *type, aes_direction_t direction) {
++    if (!ctx) {
++        return -1;
++    }
+     uint8_t key[AES_128_BLOCK_SIZE], iv[AES_128_BLOCK_SIZE]; 
+     memcpy(key, ctx->key, AES_128_BLOCK_SIZE);
+     memcpy(iv, ctx->iv, AES_128_BLOCK_SIZE);
+ 
+     if (!EVP_CIPHER_CTX_reset(ctx->cipher_ctx)) {
+-        handle_error(__func__);
++        return handle_error(__func__);
+     }
+ 
+     if (direction == AES_ENCRYPT) {
+         if (!EVP_EncryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
+-            handle_error(__func__);
++            return handle_error(__func__);
+         }
+     } else {
+         if (!EVP_DecryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
+-            handle_error(__func__);
++            return handle_error(__func__);
+         }
+     }
+ 
+     memcpy(ctx->key, key, AES_128_BLOCK_SIZE);
+     memcpy(ctx->iv, iv, AES_128_BLOCK_SIZE);
+     EVP_CIPHER_CTX_set_padding(ctx->cipher_ctx, 0);
++    return 0;
+ }
+ 
+ // AES CTR
+@@ -142,23 +159,28 @@ aes_ctx_t *aes_ctr_init(const uint8_t *key, const uint8_t *iv) {
+     return aes_init(key, iv, EVP_aes_128_ctr(), AES_ENCRYPT);
+ }
+ 
+-void aes_ctr_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+-    aes_encrypt(ctx, in, out, len);
++int aes_ctr_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
++    if (aes_encrypt(ctx, in, out, len) < 0) {
++        return -1;
++    }
+     ctx->block_offset = (ctx->block_offset + len) % AES_128_BLOCK_SIZE;
++    return 0;
+ }
+ 
+-void aes_ctr_start_fresh_block(aes_ctx_t *ctx) {
++int aes_ctr_start_fresh_block(aes_ctx_t *ctx) {
+     // Is there a better way to do this?
+-    if (ctx->block_offset == 0) return;
+-    aes_ctr_encrypt(ctx, waste, waste, AES_128_BLOCK_SIZE - ctx->block_offset);
++    uint8_t waste[AES_128_BLOCK_SIZE] = {0};
++    if (!ctx) return -1;
++    if (ctx->block_offset == 0) return 0;
++    return aes_ctr_encrypt(ctx, waste, waste, AES_128_BLOCK_SIZE - ctx->block_offset);
+ }
+ 
+-void aes_ctr_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+-    aes_encrypt(ctx, in, out, len);
++int aes_ctr_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
++    return aes_encrypt(ctx, in, out, len);
+ }
+ 
+-void aes_ctr_reset(aes_ctx_t *ctx) {
+-    aes_reset(ctx, EVP_aes_128_ctr(), AES_ENCRYPT);
++int aes_ctr_reset(aes_ctx_t *ctx) {
++    return aes_reset(ctx, EVP_aes_128_ctr(), AES_ENCRYPT);
+ }
+ 
+ void aes_ctr_destroy(aes_ctx_t *ctx) {
+@@ -171,18 +193,19 @@ aes_ctx_t *aes_cbc_init(const uint8_t *key, const uint8_t *iv, aes_direction_t d
+     return aes_init(key, iv, EVP_aes_128_cbc(), direction);
+ }
+ 
+-void aes_cbc_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+-    assert(ctx->direction == AES_ENCRYPT);
+-    aes_encrypt(ctx, in, out, len);
++int aes_cbc_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
++    if (!ctx || ctx->direction != AES_ENCRYPT) return -1;
++    return aes_encrypt(ctx, in, out, len);
+ }
+ 
+-void aes_cbc_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+-    assert(ctx->direction == AES_DECRYPT);
+-    aes_decrypt(ctx, in, out, len);
++int aes_cbc_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
++    if (!ctx || ctx->direction != AES_DECRYPT) return -1;
++    return aes_decrypt(ctx, in, out, len);
+ }
+ 
+-void aes_cbc_reset(aes_ctx_t *ctx) {
+-    aes_reset(ctx, EVP_aes_128_cbc(), ctx->direction);
++int aes_cbc_reset(aes_ctx_t *ctx) {
++    if (!ctx) return -1;
++    return aes_reset(ctx, EVP_aes_128_cbc(), ctx->direction);
+ }
+ 
+ void aes_cbc_destroy(aes_ctx_t *ctx) {
+@@ -198,17 +221,15 @@ struct x25519_key_s {
+ x25519_key_t *x25519_key_generate(void) {
+ 
+     x25519_key_t *key = (x25519_key_t *) calloc(1, sizeof(x25519_key_t));
+-    assert(key);
++    if (!key) {
++        return NULL;
++    }
+ 
+     EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
+-    if (!pctx) {
+-        handle_error(__func__);
+-    }
+-    if (!EVP_PKEY_keygen_init(pctx)) {
+-        handle_error(__func__);
+-    }
+-    if (!EVP_PKEY_keygen(pctx, &key->pkey)) {
++    if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 || EVP_PKEY_keygen(pctx, &key->pkey) <= 0) {
+         handle_error(__func__);
++        x25519_key_destroy(key);
++        key = NULL;
+     }
+     EVP_PKEY_CTX_free(pctx);
+ 
+@@ -218,21 +239,25 @@ x25519_key_t *x25519_key_generate(void) {
+ x25519_key_t *x25519_key_from_raw(const unsigned char data[X25519_KEY_SIZE]) {
+ 
+     x25519_key_t *key = (x25519_key_t *) calloc(1, sizeof(x25519_key_t));
+-    assert(key);
++    if (!key) {
++        return NULL;
++    }
+ 
+     key->pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, data, X25519_KEY_SIZE);
+     if (!key->pkey) {
+         handle_error(__func__);
++        free(key);
++        return NULL;
+     }
+ 
+     return key;
+ }
+ 
+-void x25519_key_get_raw(unsigned char data[X25519_KEY_SIZE], const x25519_key_t *key) {
+-    assert(key);
+-    if (!EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {X25519_KEY_SIZE})) {
+-        handle_error(__func__);
++int x25519_key_get_raw(unsigned char data[X25519_KEY_SIZE], const x25519_key_t *key) {
++    if (!key || !EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {X25519_KEY_SIZE})) {
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+ void x25519_key_destroy(x25519_key_t *key) {
+@@ -242,26 +267,22 @@ void x25519_key_destroy(x25519_key_t *key) {
+     }
+ }
+ 
+-void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
++/* GlassOS: also fails for a key of theirs that gives everybody the same secret, zero (one of low order) */
++int x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
+     EVP_PKEY_CTX *pctx;
++    int ret = 0;
+ 
+-    assert(ours);
+-    assert(theirs);
++    if (!ours || !theirs) {
++        return -1;
++    }
+ 
+     pctx = EVP_PKEY_CTX_new(ours->pkey, NULL);
+-    if (!pctx) {
+-        handle_error(__func__);
+-    }
+-    if (!EVP_PKEY_derive_init(pctx)) {
+-        handle_error(__func__);
+-    }
+-    if (!EVP_PKEY_derive_set_peer(pctx, theirs->pkey)) {
+-        handle_error(__func__);
+-    }
+-    if (!EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE})) {
+-        handle_error(__func__);
++    if (!pctx || EVP_PKEY_derive_init(pctx) <= 0 || EVP_PKEY_derive_set_peer(pctx, theirs->pkey) <= 0 ||
++        EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE}) <= 0) {
++        ret = handle_error(__func__);
+     }
+     EVP_PKEY_CTX_free(pctx);
++    return ret;
+ }
+ 
+ // GCM AES 128
+@@ -275,58 +296,48 @@ int gcm_encrypt(const unsigned char *plaintext, int plaintext_len, unsigned char
+     
+     int ciphertext_len = 0;
+ 
+-    if(!(ctx = EVP_CIPHER_CTX_new()))
+-      handle_error(__func__);
+-
+-    if(1 != EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL))
+-        handle_error(__func__);
+-
+-    if(1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL))
+-        handle_error(__func__);
+-
+-    if(1 != EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv))
+-        handle_error(__func__);
+-
+-    if(1 != EVP_EncryptUpdate(ctx, ciphertext, &len, plaintext, plaintext_len))
+-        handle_error(__func__);
++    /* GlassOS: returns -1 if any of this fails */
++    if(!(ctx = EVP_CIPHER_CTX_new()) ||
++       1 != EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) ||
++       1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL) ||
++       1 != EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) ||
++       1 != EVP_EncryptUpdate(ctx, ciphertext, &len, plaintext, plaintext_len))
++        goto failed;
+     ciphertext_len = len;
+ 
+     if(1 != EVP_EncryptFinal_ex(ctx, ciphertext + len, &len))
+-        handle_error(__func__);
++        goto failed;
+     ciphertext_len += len;
+ 
+     if(1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag))
+-        handle_error(__func__);
++        goto failed;
+ 
+     EVP_CIPHER_CTX_free(ctx);
+ 
+     return ciphertext_len;
++
++ failed:
++    EVP_CIPHER_CTX_free(ctx);
++    return handle_error(__func__);
+ }
+ 
+ int gcm_decrypt(unsigned char *ciphertext, int ciphertext_len, unsigned char *plaintext,
+                 unsigned char *key, unsigned char *iv, unsigned char *tag)
+ {
+     EVP_CIPHER_CTX *ctx = NULL;
+-
+-    if(!(ctx = EVP_CIPHER_CTX_new()))
+-        handle_error(__func__);
+-
+-    if(!EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL))
+-        handle_error(__func__);
+-
+-    if(!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL))
+-        handle_error(__func__);
+-
+-    if(!EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv))
+-        handle_error(__func__);
+-
+     int len = 0;
+-    if(!EVP_DecryptUpdate(ctx, plaintext, &len, ciphertext, ciphertext_len))
+-        handle_error(__func__);
+-    int plaintext_len = len;
+ 
+-    if(!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag))
+-        handle_error(__func__);
++    /* GlassOS: returns -1 if any of this fails, as when the tag is wrong */
++    if(!(ctx = EVP_CIPHER_CTX_new()) ||
++       !EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) ||
++       !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL) ||
++       !EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) ||
++       !EVP_DecryptUpdate(ctx, plaintext, &len, ciphertext, ciphertext_len) ||
++       !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag)) {
++        EVP_CIPHER_CTX_free(ctx);
++        return handle_error(__func__);
++    }
++    int plaintext_len = len;
+ 
+     int ret = EVP_DecryptFinal_ex(ctx, plaintext + len, &len);
+ 
+@@ -358,8 +369,10 @@ ed25519_key_t *ed25519_key_generate(const char *device_id, const char *keyfile,
+     *result = 0;
+ 
+     ed25519_key_t *key = (ed25519_key_t *) calloc(1, sizeof(ed25519_key_t));
+-    assert(key);
+-   
++    if (!key) {
++        return NULL;
++    }
++
+     if (use_keyfile) {
+         file = fopen(keyfile, "r");
+         if (file) {
+@@ -380,24 +393,19 @@ ed25519_key_t *ed25519_key_generate(const char *device_id, const char *keyfile,
+         sha_ctx_t *ctx = sha_init();
+         sha_update(ctx, (const unsigned char *) salt, (unsigned int) strlen(salt));
+         sha_update(ctx, (const unsigned char *) device_id, (unsigned int) strlen(device_id));
+-        sha_final(ctx, hash, NULL);
++        if (!sha_final(ctx, hash, NULL)) {
++            key->pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const unsigned char *) hash, ED25519_KEY_SIZE);
++        }
+         sha_destroy(ctx);
+-        key->pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const unsigned char *) hash, ED25519_KEY_SIZE);
+     }
+ 
+     if (new_pk) {
+         pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+-        if (!pctx) {
+-            handle_error(__func__);
+-        }
+-        if (!EVP_PKEY_keygen_init(pctx)) {
+-            handle_error(__func__);
+-        }
+-        if (!EVP_PKEY_keygen(pctx, &key->pkey)) {
+-            handle_error(__func__);
++        if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 || EVP_PKEY_keygen(pctx, &key->pkey) <= 0) {
++            key->pkey = NULL;
+         }
+         EVP_PKEY_CTX_free(pctx);
+-        if (use_keyfile) {
++        if (key->pkey && use_keyfile) {
+             file = fopen(keyfile, "w");
+             if (file) {
+                 bp = BIO_new_fp(file, BIO_NOCLOSE);
+@@ -408,83 +416,90 @@ ed25519_key_t *ed25519_key_generate(const char *device_id, const char *keyfile,
+             }
+         }
+     }
++    if (!key->pkey) {
++        handle_error(__func__);
++        free(key);
++        return NULL;
++    }
+     return key;
+ }
+ 
+ ed25519_key_t *ed25519_key_from_raw(const unsigned char data[ED25519_KEY_SIZE]) {
+ 
+     ed25519_key_t *key =  (ed25519_key_t *) calloc(1, sizeof(ed25519_key_t));
+-    assert(key);
++    if (!key) {
++        return NULL;
++    }
+ 
+     key->pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, data, ED25519_KEY_SIZE);
+     if (!key->pkey) {
+         handle_error(__func__);
++        free(key);
++        return NULL;
+     }
+ 
+     return key;
+ }
+ 
+-void ed25519_key_get_raw(unsigned char data[ED25519_KEY_SIZE], const ed25519_key_t *key) {
+-    assert(key);
+-    if (!EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {ED25519_KEY_SIZE})) {
+-        handle_error(__func__);
++int ed25519_key_get_raw(unsigned char data[ED25519_KEY_SIZE], const ed25519_key_t *key) {
++    if (!key || !EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {ED25519_KEY_SIZE})) {
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+ ed25519_key_t *ed25519_key_copy(const ed25519_key_t *key) {
+-    assert(key);
++    if (!key) {
++        return NULL;
++    }
+ 
+     ed25519_key_t *new_key = (ed25519_key_t *) calloc(1, sizeof(ed25519_key_t));
+-    assert(new_key);
++    if (!new_key) {
++        return NULL;
++    }
+ 
+-    new_key->pkey = key->pkey;
+     if (!EVP_PKEY_up_ref(key->pkey)) {
+         handle_error(__func__);
++        free(new_key);
++        return NULL;
+     }
++    new_key->pkey = key->pkey;
+ 
+     return new_key;
+ }
+ 
+-void ed25519_sign(unsigned char *signature, size_t signature_len,
++int ed25519_sign(unsigned char *signature, size_t signature_len,
+                   const unsigned char *data, size_t data_len,
+                   const ed25519_key_t *key)
+ {
++    int ret = 0;
+     EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+-    if (!mctx) {
+-        handle_error(__func__);
+-    }
+-
+-    if (!EVP_DigestSignInit(mctx, NULL, NULL, NULL, key->pkey)) {
+-        handle_error(__func__);
+-    }
+-    if (!EVP_DigestSign(mctx, signature, &signature_len, data, data_len)) {
+-        handle_error(__func__);
++    if (!mctx || !key || EVP_DigestSignInit(mctx, NULL, NULL, NULL, key->pkey) <= 0 ||
++        EVP_DigestSign(mctx, signature, &signature_len, data, data_len) <= 0) {
++        ret = handle_error(__func__);
+     }
+ 
+     EVP_MD_CTX_free(mctx);
++    return ret;
+ }
+ 
++/* GlassOS: returns 1 for a valid signature, otherwise 0, also when it could not be checked */
+ int ed25519_verify(const unsigned char *signature, size_t signature_len,
+                    const unsigned char *data, size_t data_len,
+                    const ed25519_key_t *key)
+ {
++    int ret = -1;
+     EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+-    if (!mctx) {
+-        handle_error(__func__);
+-    }
+-
+-    if (!EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, key->pkey)) {
+-        handle_error(__func__);
++    if (mctx && key && EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, key->pkey) > 0) {
++        ret = EVP_DigestVerify(mctx, signature, signature_len, data, data_len);
+     }
+-
+-    int ret = EVP_DigestVerify(mctx, signature, signature_len, data, data_len);
+     if (ret < 0) {
+         handle_error(__func__);
+     }
+ 
+     EVP_MD_CTX_free(mctx);
+ 
+-    return ret;
++    return ret == 1;
+ }
+ 
+ void ed25519_key_destroy(ed25519_key_t *key) {
+@@ -500,37 +515,57 @@ void ed25519_key_destroy(ed25519_key_t *key) {
+ 
+ struct sha_ctx_s {
+     EVP_MD_CTX *digest_ctx;
++    bool failed;
+ };
+ 
+ sha_ctx_t *sha_init() {
+     sha_ctx_t *ctx = (sha_ctx_t *) calloc(1, sizeof(sha_ctx_t));
+-    assert(ctx != NULL);
++    if (!ctx) {
++        return NULL;
++    }
+     ctx->digest_ctx = EVP_MD_CTX_new();
+-    assert(ctx->digest_ctx != NULL);
+ 
+-    if (!EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL)) {
++    if (!ctx->digest_ctx || !EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL)) {
+         handle_error(__func__);
++        sha_destroy(ctx);
++        return NULL;
+     }
+     return ctx;
+ }
+ 
+-void sha_update(sha_ctx_t *ctx, const uint8_t *in, int len) {
+-    if (!EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
+-        handle_error(__func__);
++/* GlassOS: a failed update makes the final one fail too, so that callers need to check only that */
++int sha_update(sha_ctx_t *ctx, const uint8_t *in, int len) {
++    if (!ctx) {
++        return -1;
++    }
++    if (len < 0 || !EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
++        ctx->failed = true;
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+-void sha_final(sha_ctx_t *ctx, uint8_t *out, unsigned int *len) {
++int sha_final(sha_ctx_t *ctx, uint8_t *out, unsigned int *len) {
++    if (!ctx || ctx->failed) {
++        return -1;
++    }
+     if (!EVP_DigestFinal_ex(ctx->digest_ctx, out, len)) {
+-        handle_error(__func__);
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+-void sha_reset(sha_ctx_t *ctx) {
++int sha_reset(sha_ctx_t *ctx) {
++    if (!ctx) {
++        return -1;
++    }
++    ctx->failed = false;
+     if (!EVP_MD_CTX_reset(ctx->digest_ctx) ||
+         !EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL)) {
+-        handle_error(__func__);
++        ctx->failed = true;
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+ void sha_destroy(sha_ctx_t *ctx) {
+@@ -543,38 +578,57 @@ void sha_destroy(sha_ctx_t *ctx) {
+ //MD5
+ struct md5_ctx_s {
+     EVP_MD_CTX *digest_ctx;
++    bool failed;
+ };
+ 
+ md5_ctx_t *md5_init() {
+     md5_ctx_t *ctx = (md5_ctx_t *) calloc(1, sizeof(md5_ctx_t));
+-    assert(ctx != NULL);
++    if (!ctx) {
++        return NULL;
++    }
+     ctx->digest_ctx = EVP_MD_CTX_new();
+-    assert(ctx->digest_ctx != NULL);
+ 
+-    if (!EVP_DigestInit_ex(ctx->digest_ctx, EVP_md5(), NULL)) {
++    if (!ctx->digest_ctx || !EVP_DigestInit_ex(ctx->digest_ctx, EVP_md5(), NULL)) {
+         handle_error(__func__);
++        md5_destroy(ctx);
++        return NULL;
+     }
+     return ctx;
+ }
+ 
+-void md5_update(md5_ctx_t *ctx, const uint8_t *in, int len) {
+-    if (!EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
+-        handle_error(__func__);
++/* GlassOS: a failed update makes the final one fail too, so that callers need to check only that */
++int md5_update(md5_ctx_t *ctx, const uint8_t *in, int len) {
++    if (!ctx) {
++        return -1;
++    }
++    if (len < 0 || !EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
++        ctx->failed = true;
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+-void md5_final(md5_ctx_t *ctx, uint8_t *out, unsigned int *len) {
++int md5_final(md5_ctx_t *ctx, uint8_t *out, unsigned int *len) {
++    if (!ctx || ctx->failed) {
++        return -1;
++    }
+     if (!EVP_DigestFinal_ex(ctx->digest_ctx, out, len)) {
+-        handle_error(__func__);
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+-void md5_reset(md5_ctx_t *ctx) {
++int md5_reset(md5_ctx_t *ctx) {
++    if (!ctx) {
++        return -1;
++    }
++    ctx->failed = false;
+     if (!EVP_MD_CTX_reset(ctx->digest_ctx) ||
+         !EVP_DigestInit_ex(ctx->digest_ctx, EVP_md5(), NULL)) {
+-
+-        handle_error(__func__);
++        ctx->failed = true;
++        return handle_error(__func__);
+     }
++    return 0;
+ }
+ 
+ void md5_destroy(md5_ctx_t *ctx) {
+@@ -590,9 +644,12 @@ char *get_md5(char *string) {
+     md5_ctx_t *ctx = NULL;
+     ctx = md5_init();
+     md5_update(ctx, (const unsigned char *) string, strlen(string));
+-    md5_final(ctx, hash, NULL);
++    int ret = md5_final(ctx, hash, NULL);
+     md5_destroy(ctx);
+     ctx = NULL;
++    if (ret < 0) {
++        return NULL;
++    }
+     char *result_str = utils_hex_to_string(hash, MD5_DIGEST_LENGTH);
+     return result_str;   //must free result_str after use
+ }
+@@ -604,23 +661,10 @@ int get_random_bytes(unsigned char *buf, int num) {
+ void pk_to_base64(const unsigned char *pk, int pk_len, char *pk_base64, int len) {
+     memset(pk_base64, 0, len);
+     int len64 = (4 * (pk_len /3)) + (pk_len % 3 ? 4 : 0);
+-    
+-    assert (len > len64);
+-    
+-    BIO *b64 = BIO_new(BIO_f_base64());
+-    BIO *bio = BIO_new(BIO_s_mem());
+-    BUF_MEM *bufferPtr = NULL;
+-
+ 
+-    bio = BIO_push(b64, bio);
+-  
+-    BIO_set_flags(bio, BIO_FLAGS_BASE64_NO_NL);
+-    BIO_write(bio, pk, pk_len);
+-    BIO_flush(bio);
+-
+-    BIO_get_mem_ptr(bio, &bufferPtr);
+-    BIO_set_close(bio, BIO_NOCLOSE);
+-    BIO_free_all(bio);
+-    memcpy(pk_base64,(*bufferPtr).data, len64);
++    /* GlassOS: the same text without a BIO, whose buffer was never freed; it adds the final null */
++    if (len > len64) {
++        EVP_EncodeBlock((unsigned char *) pk_base64, pk, pk_len);
++    }
+ }
+   
+diff --git a/lib/crypto.h b/lib/crypto.h
+index b999c92..bc3a132 100644
+--- a/lib/crypto.h
++++ b/lib/crypto.h
+@@ -18,11 +18,15 @@
+  * Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
+  *
+  *  modified by fduncanh 2023
++ *  Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ *  for what changed and when.
+  */
+ 
+ /*
+  * Helper methods for various crypto operations.
+  * Uses OpenSSL behind the scenes.
++ * GlassOS: none of them ends the program. Those that return an int return 0 for success and -1 for failure, unless
++ * noted; those that return a pointer return NULL for failure. A NULL context or key is a failure too.
+ */
+ 
+ #ifndef CRYPTO_H
+@@ -44,16 +48,16 @@ typedef enum aes_direction_e { AES_DECRYPT, AES_ENCRYPT } aes_direction_t;
+ typedef struct aes_ctx_s aes_ctx_t;
+ 
+ aes_ctx_t *aes_ctr_init(const uint8_t *key, const uint8_t *iv);
+-void aes_ctr_reset(aes_ctx_t *ctx);
+-void aes_ctr_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
+-void aes_ctr_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
+-void aes_ctr_start_fresh_block(aes_ctx_t *ctx);
++int aes_ctr_reset(aes_ctx_t *ctx);
++int aes_ctr_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
++int aes_ctr_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
++int aes_ctr_start_fresh_block(aes_ctx_t *ctx);
+ void aes_ctr_destroy(aes_ctx_t *ctx);
+ 
+ aes_ctx_t *aes_cbc_init(const uint8_t *key, const uint8_t *iv, aes_direction_t direction);
+-void aes_cbc_reset(aes_ctx_t *ctx);
+-void aes_cbc_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
+-void aes_cbc_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
++int aes_cbc_reset(aes_ctx_t *ctx);
++int aes_cbc_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
++int aes_cbc_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len);
+ void aes_cbc_destroy(aes_ctx_t *ctx);
+ 
+ // X25519
+@@ -64,12 +68,12 @@ typedef struct x25519_key_s x25519_key_t;
+ 
+ x25519_key_t *x25519_key_generate(void);
+ x25519_key_t *x25519_key_from_raw(const unsigned char data[X25519_KEY_SIZE]);
+-void x25519_key_get_raw(unsigned char data[X25519_KEY_SIZE], const x25519_key_t *key);
++int x25519_key_get_raw(unsigned char data[X25519_KEY_SIZE], const x25519_key_t *key);
+ void x25519_key_destroy(x25519_key_t *key);
+-int get_random_bytes(unsigned char *buf, int num);
++int get_random_bytes(unsigned char *buf, int num);   /* 1 for success */
+ void pk_to_base64(const unsigned char *pk, int pk_len, char *pk_base64, int len);
+   
+-void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs);
++int x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs);
+ 
+ // GCM AES 128
+ 
+@@ -85,7 +89,7 @@ typedef struct ed25519_key_s ed25519_key_t;
+ 
+ ed25519_key_t *ed25519_key_generate(const char *device_id, const char * keyfile, int * result);
+ ed25519_key_t *ed25519_key_from_raw(const unsigned char data[ED25519_KEY_SIZE]);
+-void ed25519_key_get_raw(unsigned char data[ED25519_KEY_SIZE], const ed25519_key_t *key);
++int ed25519_key_get_raw(unsigned char data[ED25519_KEY_SIZE], const ed25519_key_t *key);
+ /*
+  * Note that this function does *not copy* the OpenSSL key but only the wrapper. The internal OpenSSL key is still the
+  * same. Only the reference count is increased so destroying both the original and the copy is allowed.
+@@ -93,9 +97,10 @@ void ed25519_key_get_raw(unsigned char data[ED25519_KEY_SIZE], const ed25519_key
+ ed25519_key_t *ed25519_key_copy(const ed25519_key_t *key);
+ void ed25519_key_destroy(ed25519_key_t *key);
+ 
+-void ed25519_sign(unsigned char *signature, size_t signature_len,
+-                  const unsigned char *data, size_t data_len,
+-                  const ed25519_key_t *key);
++int ed25519_sign(unsigned char *signature, size_t signature_len,
++                 const unsigned char *data, size_t data_len,
++                 const ed25519_key_t *key);
++/* 1 for a valid signature, 0 for any other */
+ int ed25519_verify(const unsigned char *signature, size_t signature_len,
+                    const unsigned char *data, size_t data_len,
+                    const ed25519_key_t *key);
+@@ -104,17 +109,17 @@ int ed25519_verify(const unsigned char *signature, size_t signature_len,
+ 
+ typedef struct sha_ctx_s sha_ctx_t;
+ sha_ctx_t *sha_init();
+-void sha_update(sha_ctx_t *ctx, const uint8_t *in, int len);
+-void sha_final(sha_ctx_t *ctx, uint8_t *out, unsigned int *len);
+-void sha_reset(sha_ctx_t *ctx);
++int sha_update(sha_ctx_t *ctx, const uint8_t *in, int len);
++int sha_final(sha_ctx_t *ctx, uint8_t *out, unsigned int *len);
++int sha_reset(sha_ctx_t *ctx);
+ void sha_destroy(sha_ctx_t *ctx);
+ 
+ //MD5
+ typedef struct md5_ctx_s md5_ctx_t;
+ md5_ctx_t *md5_init();
+-void md5_update(md5_ctx_t *ctx, const uint8_t *in, int len);
+-void md5_final(md5_ctx_t *ctx, uint8_t *out, unsigned int *len);
+-void md5_reset(md5_ctx_t *ctx);
++int md5_update(md5_ctx_t *ctx, const uint8_t *in, int len);
++int md5_final(md5_ctx_t *ctx, uint8_t *out, unsigned int *len);
++int md5_reset(md5_ctx_t *ctx);
+ void md5_destroy(md5_ctx_t *ctx);
+ char *get_md5(char *string);
+   
+diff --git a/lib/fairplay_playfair.c b/lib/fairplay_playfair.c
+index 2a72fdf..f1b949c 100644
+--- a/lib/fairplay_playfair.c
++++ b/lib/fairplay_playfair.c
+@@ -10,6 +10,10 @@
+  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  *  Lesser General Public License for more details.
++ *
++ *===================================================================
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ #include <stdlib.h>
+@@ -19,7 +23,9 @@
+ #include "fairplay.h"
+ #include "playfair/playfair.h"
+ 
+-char reply_message[4][142] = {{0x46,0x50,0x4c,0x59,0x03,0x01,0x02,0x00,0x00,0x00,0x00,0x82,0x02,0x00,0x0f,0x9f,0x3f,0x9e,0x0a,0x25,0x21,0xdb,0xdf,0x31,0x2a,0xb2,0xbf,0xb2,0x9e,0x8d,0x23,0x2b,0x63,0x76,0xa8,0xc8,0x18,0x70,0x1d,0x22,0xae,0x93,0xd8,0x27,0x37,0xfe,0xaf,0x9d,0xb4,0xfd,0xf4,0x1c,0x2d,0xba,0x9d,0x1f,0x49,0xca,0xaa,0xbf,0x65,0x91,0xac,0x1f,0x7b,0xc6,0xf7,0xe0,0x66,0x3d,0x21,0xaf,0xe0,0x15,0x65,0x95,0x3e,0xab,0x81,0xf4,0x18,0xce,0xed,0x09,0x5a,0xdb,0x7c,0x3d,0x0e,0x25,0x49,0x09,0xa7,0x98,0x31,0xd4,0x9c,0x39,0x82,0x97,0x34,0x34,0xfa,0xcb,0x42,0xc6,0x3a,0x1c,0xd9,0x11,0xa6,0xfe,0x94,0x1a,0x8a,0x6d,0x4a,0x74,0x3b,0x46,0xc3,0xa7,0x64,0x9e,0x44,0xc7,0x89,0x55,0xe4,0x9d,0x81,0x55,0x00,0x95,0x49,0xc4,0xe2,0xf7,0xa3,0xf6,0xd5,0xba},
++#define FAIRPLAY_MODES 4
++
++char reply_message[FAIRPLAY_MODES][142] = {{0x46,0x50,0x4c,0x59,0x03,0x01,0x02,0x00,0x00,0x00,0x00,0x82,0x02,0x00,0x0f,0x9f,0x3f,0x9e,0x0a,0x25,0x21,0xdb,0xdf,0x31,0x2a,0xb2,0xbf,0xb2,0x9e,0x8d,0x23,0x2b,0x63,0x76,0xa8,0xc8,0x18,0x70,0x1d,0x22,0xae,0x93,0xd8,0x27,0x37,0xfe,0xaf,0x9d,0xb4,0xfd,0xf4,0x1c,0x2d,0xba,0x9d,0x1f,0x49,0xca,0xaa,0xbf,0x65,0x91,0xac,0x1f,0x7b,0xc6,0xf7,0xe0,0x66,0x3d,0x21,0xaf,0xe0,0x15,0x65,0x95,0x3e,0xab,0x81,0xf4,0x18,0xce,0xed,0x09,0x5a,0xdb,0x7c,0x3d,0x0e,0x25,0x49,0x09,0xa7,0x98,0x31,0xd4,0x9c,0x39,0x82,0x97,0x34,0x34,0xfa,0xcb,0x42,0xc6,0x3a,0x1c,0xd9,0x11,0xa6,0xfe,0x94,0x1a,0x8a,0x6d,0x4a,0x74,0x3b,0x46,0xc3,0xa7,0x64,0x9e,0x44,0xc7,0x89,0x55,0xe4,0x9d,0x81,0x55,0x00,0x95,0x49,0xc4,0xe2,0xf7,0xa3,0xf6,0xd5,0xba},
+                               {0x46,0x50,0x4c,0x59,0x03,0x01,0x02,0x00,0x00,0x00,0x00,0x82,0x02,0x01,0xcf,0x32,0xa2,0x57,0x14,0xb2,0x52,0x4f,0x8a,0xa0,0xad,0x7a,0xf1,0x64,0xe3,0x7b,0xcf,0x44,0x24,0xe2,0x00,0x04,0x7e,0xfc,0x0a,0xd6,0x7a,0xfc,0xd9,0x5d,0xed,0x1c,0x27,0x30,0xbb,0x59,0x1b,0x96,0x2e,0xd6,0x3a,0x9c,0x4d,0xed,0x88,0xba,0x8f,0xc7,0x8d,0xe6,0x4d,0x91,0xcc,0xfd,0x5c,0x7b,0x56,0xda,0x88,0xe3,0x1f,0x5c,0xce,0xaf,0xc7,0x43,0x19,0x95,0xa0,0x16,0x65,0xa5,0x4e,0x19,0x39,0xd2,0x5b,0x94,0xdb,0x64,0xb9,0xe4,0x5d,0x8d,0x06,0x3e,0x1e,0x6a,0xf0,0x7e,0x96,0x56,0x16,0x2b,0x0e,0xfa,0x40,0x42,0x75,0xea,0x5a,0x44,0xd9,0x59,0x1c,0x72,0x56,0xb9,0xfb,0xe6,0x51,0x38,0x98,0xb8,0x02,0x27,0x72,0x19,0x88,0x57,0x16,0x50,0x94,0x2a,0xd9,0x46,0x68,0x8a},
+                               {0x46,0x50,0x4c,0x59,0x03,0x01,0x02,0x00,0x00,0x00,0x00,0x82,0x02,0x02,0xc1,0x69,0xa3,0x52,0xee,0xed,0x35,0xb1,0x8c,0xdd,0x9c,0x58,0xd6,0x4f,0x16,0xc1,0x51,0x9a,0x89,0xeb,0x53,0x17,0xbd,0x0d,0x43,0x36,0xcd,0x68,0xf6,0x38,0xff,0x9d,0x01,0x6a,0x5b,0x52,0xb7,0xfa,0x92,0x16,0xb2,0xb6,0x54,0x82,0xc7,0x84,0x44,0x11,0x81,0x21,0xa2,0xc7,0xfe,0xd8,0x3d,0xb7,0x11,0x9e,0x91,0x82,0xaa,0xd7,0xd1,0x8c,0x70,0x63,0xe2,0xa4,0x57,0x55,0x59,0x10,0xaf,0x9e,0x0e,0xfc,0x76,0x34,0x7d,0x16,0x40,0x43,0x80,0x7f,0x58,0x1e,0xe4,0xfb,0xe4,0x2c,0xa9,0xde,0xdc,0x1b,0x5e,0xb2,0xa3,0xaa,0x3d,0x2e,0xcd,0x59,0xe7,0xee,0xe7,0x0b,0x36,0x29,0xf2,0x2a,0xfd,0x16,0x1d,0x87,0x73,0x53,0xdd,0xb9,0x9a,0xdc,0x8e,0x07,0x00,0x6e,0x56,0xf8,0x50,0xce},
+                               {0x46,0x50,0x4c,0x59,0x03,0x01,0x02,0x00,0x00,0x00,0x00,0x82,0x02,0x03,0x90,0x01,0xe1,0x72,0x7e,0x0f,0x57,0xf9,0xf5,0x88,0x0d,0xb1,0x04,0xa6,0x25,0x7a,0x23,0xf5,0xcf,0xff,0x1a,0xbb,0xe1,0xe9,0x30,0x45,0x25,0x1a,0xfb,0x97,0xeb,0x9f,0xc0,0x01,0x1e,0xbe,0x0f,0x3a,0x81,0xdf,0x5b,0x69,0x1d,0x76,0xac,0xb2,0xf7,0xa5,0xc7,0x08,0xe3,0xd3,0x28,0xf5,0x6b,0xb3,0x9d,0xbd,0xe5,0xf2,0x9c,0x8a,0x17,0xf4,0x81,0x48,0x7e,0x3a,0xe8,0x63,0xc6,0x78,0x32,0x54,0x22,0xe6,0xf7,0x8e,0x16,0x6d,0x18,0xaa,0x7f,0xd6,0x36,0x25,0x8b,0xce,0x28,0x72,0x6f,0x66,0x1f,0x73,0x88,0x93,0xce,0x44,0x31,0x1e,0x4b,0xe6,0xc0,0x53,0x51,0x93,0xe5,0xef,0x72,0xe8,0x68,0x62,0x33,0x72,0x9c,0x22,0x7d,0x82,0x0c,0x99,0x94,0x45,0xd8,0x92,0x46,0xc8,0xc3,0x59}};
+@@ -55,7 +61,11 @@ fairplay_setup(fairplay_t *fp, const unsigned char req[16], unsigned char res[14
+         return -1;
+     }
+ 
++    /* GlassOS: there is a reply for four modes; the sender names one */
+     int mode = req[14];
++    if (mode >= FAIRPLAY_MODES) {
++        return -1;
++    }
+     memcpy(res, reply_message[mode], 142);
+     fp->keymsglen = 0;
+     return 0;
+@@ -71,6 +81,12 @@ fairplay_handshake(fairplay_t *fp, const unsigned char req[164], unsigned char r
+         return -1;
+     }
+ 
++    /* GlassOS: playfair_decrypt looks up its tables for the mode named here: it has the same four */
++    if (req[12] >= FAIRPLAY_MODES) {
++        fp->keymsglen = 0;
++        return -1;
++    }
++
+     memcpy(fp->keymsg, req, 164);
+     fp->keymsglen = 164;
+ 
+diff --git a/lib/fcup_request.h b/lib/fcup_request.h
+index bbb2e75..5589644 100644
+--- a/lib/fcup_request.h
++++ b/lib/fcup_request.h
+@@ -12,6 +12,9 @@
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  * Lesser General Public License for more details.
+  *
++ *===================================================================
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ /* this file is part of raop.c via http_handlers.h and should not be included in any other file */
+@@ -63,7 +66,6 @@ char *create_fcup_request(const char *url, int request_id, const char *client_se
+     plist_to_xml(req_root_node, &plist_xml, &uint_val);
+     *datalen = (int) uint_val;
+     plist_free(req_root_node);
+-    assert(plist_xml[*datalen] == '\0');
+     return plist_xml; //needs to be freed after use
+ }
+ 
+@@ -77,12 +79,22 @@ int fcup_request(void *conn_opaque, const char *media_url, const char *client_se
+     int socket_fd = httpd_get_connection_socket_by_type(raop->httpd, CONNECTION_TYPE_PTTH, 1);
+     
+     logger_log(raop->logger, LOGGER_DEBUG, "fcup_request send socket = %d", socket_fd);
++    if (socket_fd < 0) {
++        /* GlassOS: the client has opened no reverse connection to ask on */
++        logger_log(raop->logger, LOGGER_ERR, "fcup_request: no reversed connection");
++        return -1;
++    }
+     
+     /* create xml plist request data */
+     char *plist_xml = create_fcup_request(media_url, request_id, client_session_id, &datalen);
+ 
+     /* use http_response tools for creating the reverse http request */
+     http_response_t *request = http_response_create();
++    if (!plist_xml || !request) {
++        free(plist_xml);
++        http_response_destroy(request);
++        return -1;
++    }
+     http_response_reverse_request_init(request, "POST", "/event", "HTTP/1.1");
+     http_response_add_header(request, "X-Apple-Session-ID", client_session_id);
+     http_response_add_header(request, "Content-Type", "text/x-apple-plist+xml");
+@@ -103,7 +115,7 @@ int fcup_request(void *conn_opaque, const char *media_url, const char *client_se
+ 
+     if (logger_get_level(raop->logger) >= LOGGER_DEBUG) {
+       char *request_str =  utils_data_to_text(http_request, requestlen);
+-        logger_log(raop->logger, LOGGER_DEBUG, "\n%s", request_str);
++        logger_log(raop->logger, LOGGER_DEBUG, "\n%s", request_str ? request_str : "");
+         free (request_str);
+     }
+     http_response_destroy(request);
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index c19a9f6..304229a 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -28,14 +28,15 @@ static void
+         logger_log(raop->logger, LOGGER_ERR, "hls_get_current_video: failed to identify current_playlist");
+         return NULL;
+     }
+-    assert(raop->airplay_video[raop->current_video]);
++    /* GlassOS: may be NULL: the callers check */
+     return (void *) raop->airplay_video[raop->current_video];
+ }
+ 
+ static int
+ get_playlist_by_uuid(raop_t *raop, const char *uuid) {
+     for (int i = 0 ;i < MAX_AIRPLAY_VIDEO; i++) {
+-        if (raop->airplay_video[i] && !strcmp(uuid, get_playback_uuid(raop->airplay_video[i]))) {
++        const char *playback_uuid = get_playback_uuid(raop->airplay_video[i]);
++        if (uuid && playback_uuid && !strcmp(uuid, playback_uuid)) {
+             return i;
+         }
+     }
+@@ -51,8 +52,8 @@ http_handler_server_info(raop_conn_t *conn, http_request_t *request, http_respon
+     int hw_addr_raw_len = 0;
+     const char *hw_addr_raw = dnssd_get_hw_addr(raop->dnssd, &hw_addr_raw_len);
+ 
+-    char *hw_addr = calloc(1, 3 * hw_addr_raw_len);
+-    utils_hwaddr_airplay(hw_addr, 3 * hw_addr_raw_len, hw_addr_raw, hw_addr_raw_len);
++    char hw_addr[3 * MAX_HWADDR_LEN] = { '\0' };
++    utils_hwaddr_airplay(hw_addr, sizeof(hw_addr), hw_addr_raw, hw_addr_raw_len);
+ 
+     plist_t r_node = plist_new_dict();
+ 
+@@ -102,27 +103,34 @@ http_handler_server_info(raop_conn_t *conn, http_request_t *request, http_respon
+     
+     plist_free(r_node);
+     http_response_add_header(response, "Content-Type", "text/x-apple-plist+xml");
+-    free(hw_addr);
+ }    
+ 
++/* GlassOS: the number after "=" in a url like /scrub?position=1.5, false if there is none */
++static bool
++get_url_value(const char *url, double *value) {
++    const char *data = strstr(url, "?");
++    data = data ? strstr(data, "=") : NULL;
++    if (!data) {
++        return false;
++    }
++    char *end = NULL;
++    *value = strtod(++data, &end);
++    return end != data;
++}
++
+ static void
+ http_handler_scrub(raop_conn_t *conn, http_request_t *request, http_response_t *response,
+                    char **response_data, int *response_datalen) {
+     raop_t *raop = conn->raop;
+     const char *url = http_request_get_url(request);
+-    const char *data = strstr(url, "?");
+-    float scrub_position = 0.0f;
+-    if (data) {
+-        data++;
+-        const char *position = strstr(data, "=") + 1;
+-        char *end = NULL;
+-        double value = strtod(position, &end);
+-        if (end && end != position) {
+-            scrub_position = (float) value;
+-            logger_log(raop->logger, LOGGER_DEBUG, "http_handler_scrub: got position = %.6f",
+-                       scrub_position);	  
+-        }
++    double value = 0.0;
++    if (!get_url_value(url, &value)) {
++        logger_log(raop->logger, LOGGER_ERR, "http_handler_scrub: no position in %s", url);
++        http_response_init(response, "HTTP/1.1", 400, "Bad Request");
++        return;
+     }
++    float scrub_position = (float) value;
++    logger_log(raop->logger, LOGGER_DEBUG, "http_handler_scrub: got position = %.6f", scrub_position);
+     logger_log(raop->logger, LOGGER_DEBUG, "**********************SCRUB %f ***********************",scrub_position);
+     raop->callbacks.on_video_scrub(raop->callbacks.cls, scrub_position);
+ }
+@@ -133,18 +141,14 @@ http_handler_rate(raop_conn_t *conn, http_request_t *request, http_response_t *r
+ 
+     raop_t *raop = conn->raop;
+     const char *url = http_request_get_url(request);
+-    const char *data = strstr(url, "?");
+-    float rate_value = 0.0f;
+-    if (data) {
+-        data++;
+-        const char *rate = strstr(data, "=") + 1;
+-        char *end = NULL;
+-        float value = strtof(rate, &end);
+-        if (end && end != rate) {
+-            rate_value =  value;
+-            logger_log(raop->logger, LOGGER_DEBUG, "http_handler_rate: got rate = %.6f", rate_value);
+-        }
++    double value = 0.0;
++    if (!get_url_value(url, &value)) {
++        logger_log(raop->logger, LOGGER_ERR, "http_handler_rate: no rate in %s", url);
++        http_response_init(response, "HTTP/1.1", 400, "Bad Request");
++        return;
+     }
++    float rate_value = (float) value;
++    logger_log(raop->logger, LOGGER_DEBUG, "http_handler_rate: got rate = %.6f", rate_value);
+     raop->callbacks.on_video_rate(raop->callbacks.cls, rate_value);
+ }
+ 
+@@ -183,13 +187,16 @@ http_handler_set_property(raop_conn_t *conn,
+     */
+ 
+     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+-    assert(airplay_video);
++    if (!airplay_video) {
++        /* GlassOS: no video, no property */
++        goto post_error;
++    }
+     if (!strcmp(property, "selectedMediaArray")) {
+         /* verify that this request contains a binary plist*/
+         char *header_str = NULL;
+         int request_datalen = 0;
+         http_request_get_header_string(request, &header_str);
+-        bool is_plist = strstr(header_str,"apple-binary-plist");
++        bool is_plist = (header_str && strstr(header_str,"apple-binary-plist"));
+         free(header_str);
+         if (!is_plist) {
+             logger_log(raop->logger, LOGGER_DEBUG, "POST /setProperty?selectedMediaArray"
+@@ -205,12 +212,11 @@ http_handler_set_property(raop_conn_t *conn,
+         if (!req_value_node || !PLIST_IS_ARRAY(req_value_node)) {	  
+             logger_log(raop->logger, LOGGER_INFO, "POST /setProperty?selectedMediaArray"
+                    " did not provide expected plist from client");
++            plist_free (req_root_node);
+             goto post_error;
+         }
+ 
+         int count = plist_array_get_size(req_value_node);
+-        char *name = NULL;
+-        char *code = NULL;
+         char *language_name = NULL;
+         char *language_code = NULL;
+         for (int i = 0; i < count; i++) {
+@@ -218,38 +224,18 @@ http_handler_set_property(raop_conn_t *conn,
+             if (!language_name) {
+                 plist_t req_value_options_name_node =  plist_dict_get_item(req_value_array_node,"MediaSelectionOptionsName");
+                 if (PLIST_IS_STRING(req_value_options_name_node)) {
+-                    plist_get_string_val(req_value_options_name_node, &name);
+-                    if (name) {
+-                        language_name = (char *) calloc(strlen(name) + 1, sizeof(char));
+-                        if (!language_name) {
+-                            printf("Memory allocation failed\n");
+-                            exit(1);
+-                        }
+-                        memcpy(language_name, name, strlen(name));
+-                        plist_mem_free(name);
+-                    }
++                    plist_get_string_val(req_value_options_name_node, &language_name);
+                 }
+             }
+             if (!language_code) {
+                 plist_t req_value_options_code_node =  plist_dict_get_item(req_value_array_node,"MediaSelectionOptionsUnicodeLanguageIdentifier");
+                 if (PLIST_IS_STRING(req_value_options_code_node)) {
+-                    plist_get_string_val(req_value_options_code_node, &code);
+-                    if (code) {
+-                        language_code = (char *) calloc(strlen(code) + 1, sizeof(char));
+-                        if (!language_code) {
+-                            printf("Memory allocation failed\n");
+-                            exit(1);
+-                        }
+-                        memcpy(language_code, code, strlen(code));
+-                        plist_mem_free(code);
+-                    }
++                    plist_get_string_val(req_value_options_code_node, &language_code);
+                 }
+             }
++            /* GlassOS: the array's nodes are freed with req_root_node, not here as well */
+             if (language_code && language_name) {
+                 break;
+-            } else {
+-                plist_free (req_value_array_node);
+-                continue;
+             }
+         }
+         plist_free (req_root_node);
+@@ -302,7 +288,7 @@ http_handler_fpsetup2(raop_conn_t *conn, http_request_t *request, http_response_
+     int req_datalen = 0;
+     const unsigned char *req_data = (unsigned char *) http_request_get_data(request, &req_datalen);
+     logger_log(raop->logger, LOGGER_ERR, "only FairPlay version 0x03 is implemented, version is 0x%2.2x",
+-               req_data[4]);
++               req_data && req_datalen > 4 ? req_data[4] : 0);
+     http_response_init(response, "HTTP/1.1", 421, "Misdirected Request");
+ }
+ 
+@@ -487,17 +473,17 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+         goto post_action_error;
+     }    
+     const char *apple_session_id = get_apple_session_id(airplay_video);
+-    if (strcmp(session_id, apple_session_id)){
++    if (!apple_session_id || strcmp(session_id, apple_session_id)){
+         logger_log(raop->logger, LOGGER_ERR, "X-Apple-Session-ID has changed:\n  was:\"%s\"\n  now:\"%s\"",
+-                   apple_session_id, session_id);
++                   apple_session_id ? apple_session_id : "", session_id);
+         goto post_action_error;
+     }
+ 
+     /* verify that this request contains a binary plist*/
+     char *header_str = NULL;
+     http_request_get_header_string(request, &header_str);
+-    logger_log(raop->logger, LOGGER_DEBUG, "request header: %s", header_str);
+-    data_is_plist = (strstr(header_str,"apple-binary-plist") != NULL);
++    logger_log(raop->logger, LOGGER_DEBUG, "request header: %s", header_str ? header_str : "");
++    data_is_plist = (header_str && strstr(header_str,"apple-binary-plist") != NULL);
+     free(header_str);
+     if (!data_is_plist) {
+         logger_log(raop->logger, LOGGER_INFO, "POST /action: did not receive expected plist from client");	
+@@ -545,7 +531,9 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+         plist_t req_params_item_uuid_node = plist_dict_get_item(req_params_item_node, "uuid");
+         char* remove_uuid = NULL;
+         plist_get_string_val(req_params_item_uuid_node, &remove_uuid);
+-        assert(remove_uuid);
++        if (!remove_uuid) {
++            goto post_action_error;
++        }
+         int id  =  get_playlist_by_uuid(raop, remove_uuid);
+         if (id == raop->current_video) {
+             raop->current_video = -1;
+@@ -578,7 +566,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+             char *plist_xml = NULL;
+             uint32_t plist_len = 0;
+             plist_to_xml(req_params_item_node, &plist_xml, &plist_len);
+-            printf("playlistInsert parameter item list is:\n%s", plist_xml);
++            printf("playlistInsert parameter item list is:\n%s", plist_xml ? plist_xml : "");
+             plist_mem_free(plist_xml);
+         }
+         logger_log(raop->logger, LOGGER_ERR, "FIXME: playlistInsert is not yet implemented");
+@@ -642,8 +630,8 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+         } else {
+             playlist = (char *) malloc(fcup_response_datalen + 1);
+             if (!playlist) {
+-                printf("Memory allocation failed (playlist)\n");
+-                exit(1);
++                plist_mem_free(fcup_response_url);
++                goto post_action_error;
+             }
+             playlist[fcup_response_datalen] = '\0';
+             memcpy(playlist, fcup_response_data, fcup_response_datalen);
+@@ -651,7 +639,6 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+             plist_mem_free(fcup_response_data);
+ #endif
+         }
+-        assert(playlist);
+         int playlist_len = strlen(playlist);
+     
+         if (logger_debug) {
+@@ -779,8 +766,8 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+ 
+     char *header_str = NULL;
+     http_request_get_header_string(request, &header_str);
+-    logger_log(raop->logger, LOGGER_DEBUG, "request header:\n%s", header_str);
+-    data_is_binary_plist = (strstr(header_str, "x-apple-binary-plist") != NULL);
++    logger_log(raop->logger, LOGGER_DEBUG, "request header:\n%s", header_str ? header_str : "");
++    data_is_binary_plist = (header_str && strstr(header_str, "x-apple-binary-plist") != NULL);
+     free (header_str);
+ 
+     if (data_is_binary_plist) {
+@@ -814,8 +801,7 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+     } else {
+         char *body = (char *) calloc(request_datalen + 1, sizeof(char));
+         if (!body) {
+-            printf("Memory allocation failed (body)\n");
+-            exit(1);
++            goto play_error;
+         }
+         memcpy(body, request_data, request_datalen);
+         char *saveptr = NULL;
+@@ -847,6 +833,9 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+     if (!playback_uuid) {
+         playback_uuid = strdup(apple_session_id);
+     }
++    if (!playback_uuid) {
++        goto play_error;
++    }
+ 
+ #if 0
+     for (int i = 0; i < MAX_AIRPLAY_VIDEO; i++) {
+@@ -875,7 +864,6 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+         }
+         raop->current_video = id;
+         airplay_video = hls_get_current_video(raop);
+-        assert(airplay_video);
+         set_apple_session_id(airplay_video, apple_session_id, strlen(apple_session_id));
+         float resume_pos = get_resume_position_seconds(airplay_video);
+         float start_pos = get_start_position_seconds(airplay_video);
+@@ -903,8 +891,6 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+         }
+     }
+ 
+-    assert (count < MAX_AIRPLAY_VIDEO);
+-    assert(id == -1);
+     /* initialize new airplay_video structure to hold playlist */
+     for (int i = 0; i < MAX_AIRPLAY_VIDEO; i++) {
+         if (raop->airplay_video[i]) {
+@@ -913,12 +899,16 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+         id = i;
+         break;
+     }
+-    assert(id >= 0);
++    if (id < 0) {
++        goto play_error;
++    }
+ 
++    airplay_video = airplay_video_init(raop, raop->port, raop->lang);
++    if (!airplay_video) {
++        goto play_error;
++    }
+     raop->current_video = id;
+-    raop->airplay_video[id] = airplay_video_init(raop, raop->port, raop->lang);
+-    airplay_video = hls_get_current_video(raop);
+-    assert(airplay_video);
++    raop->airplay_video[id] = airplay_video;
+     set_apple_session_id(airplay_video, apple_session_id, strlen(apple_session_id));
+     set_playback_uuid(airplay_video, playback_uuid, strlen(playback_uuid));
+     free(playback_uuid);
+@@ -952,17 +942,15 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+         size_t len = strlen(get_uri_local_prefix(airplay_video)) + strlen(uri_suffix);
+         char *location = (char *) calloc(len + 1, sizeof(char));
+         if (!location) {
+-            printf("Memory allocation failed (location)\n");
+-            exit(1);
++            goto play_error;
+         }
+         strcat(location, get_uri_local_prefix(airplay_video));
+         strcat(location, uri_suffix);
+         set_playback_location(airplay_video, location, strlen(location));
+         free(location);
+         char *uri_prefix = (char *) calloc(strlen(playback_location) + 1, sizeof(char));
+-        if (!playback_location) {
+-            printf("Memeory allocation failed (playback_location)\n");
+-            exit(1);
++        if (!uri_prefix) {
++            goto play_error;
+         }
+         strcat(uri_prefix, playback_location);
+         char *end = strstr(uri_prefix, "/master.m3u8");
+@@ -998,7 +986,8 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+     if (req_root_node) {
+         plist_free(req_root_node);
+     }
+-    if (id >= 0 && raop->airplay_video[id] && !get_playback_location(raop->airplay_video[id])) {
++    /* GlassOS: also one that got its location before this failed */
++    if (id >= 0 && raop->airplay_video[id]) {
+         raop_destroy_airplay_video(raop, id);
+     }
+     logger_log(raop->logger, LOGGER_ERR, "Could not find valid Plist Data for POST/play request, Unhandled");
+@@ -1023,7 +1012,10 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+         return;
+     }
+     const char *method = http_request_get_method(request);
+-    assert (!strcmp(method, "GET"));
++    if (strcmp(method, "GET")) {
++        http_response_init(response, "HTTP/1.1", 400, "Bad Request");
++        return;
++    }
+     const char *url = http_request_get_url(request);    
+     const char* upgrade = http_request_get_header(request, "Upgrade");
+     if (upgrade) {
+@@ -1031,12 +1023,15 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+         char *header_str = NULL;
+         http_request_get_header_string(request, &header_str);
+         logger_log(raop->logger, LOGGER_INFO,
+-                   "%s\nhls upgrade request declined", header_str); 
++                   "%s\nhls upgrade request declined", header_str ? header_str : "");
+         free (header_str);
+         return;
+     }
+     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+-    assert(airplay_video);
++    if (!airplay_video) {
++        http_response_init(response, "HTTP/1.1", 404, "Not Found");
++        return;
++    }
+     if (!strcmp(url, "/master.m3u8")){
+         char * master_playlist  = get_master_playlist(airplay_video);
+         if (master_playlist) {
+@@ -1056,7 +1051,7 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+             char *data  = adjust_yt_condensed_playlist(media_playlist);
+             free(media_playlist);
+             *response_data = data;
+-            *response_datalen = strlen(data);
++            *response_datalen = data ? (int) strlen(data) : 0;
+             logger_log(raop->logger, LOGGER_INFO,
+                        "Requested media_playlist %s has %5d chunks, total duration %9.3f secs", url, chunks, duration); 
+         } else {
+diff --git a/lib/http_request.c b/lib/http_request.c
+index ec030c4..7271d6b 100644
+--- a/lib/http_request.c
++++ b/lib/http_request.c
+@@ -13,6 +13,8 @@
+  *
+  *==================================================================
+  * modified by fduncanh 2021
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ #include <stdlib.h>
+@@ -23,6 +25,13 @@
+ #include "http_request.h"
+ #include "llhttp/llhttp.h"
+ 
++/* GlassOS: what one request may hold. A sender's own are far below: cover art is the largest body. raop.c refuses
++ * more than 20 headers, or a value over 1024 bytes, with an answer; these only bound the memory until then. */
++#define MAX_URL_LEN 8192
++#define MAX_HEADERS 100
++#define MAX_HEADERS_LEN 65536       /* names and values together */
++#define MAX_BODY_LEN (8 * 1024 * 1024)
++
+ struct http_request_s {
+     llhttp_t parser;
+     llhttp_settings_t parser_settings;
+@@ -30,35 +39,68 @@ struct http_request_s {
+     bool is_reverse;  // if true, this is a reverse-response from client
+     const char *method;
+     char *url;
+-    char protocol[9];
++    char protocol[16];
+ 
+     char **headers;
+     int headers_size;
+     int headers_index;
++    size_t headers_len;
+ 
+     char *data;
+     int datalen;
++    int datasize;
+ 
+     int complete;
+ };
+ 
++/* GlassOS: appends to a string that may arrive in pieces (*str may be NULL). Returns -1, with *str as it was, if it
++ * would get longer than max or memory runs out. */
++static int
++append_text(char **str, const char *at, size_t length, size_t max)
++{
++    size_t len = *str ? strlen(*str) : 0;
++    if (length > max || len > max - length) {
++        return -1;
++    }
++    char *longer = realloc(*str, len + length + 1);
++    if (!longer) {
++        return -1;
++    }
++    memcpy(longer + len, at, length);
++    longer[len + length] = '\0';
++    *str = longer;
++    return 0;
++}
++
++/* GlassOS: a callback that returns -1 makes the parser report an error, and httpd then drops the connection */
+ static int
+ on_url(llhttp_t *parser, const char *at, size_t length)
+ {
+     http_request_t *request = parser->data;
+-    int urllen = request->url ? strlen(request->url) : 0;
+-
+-    request->url = realloc(request->url, urllen+length+1);
+-    assert(request->url);
+-
+-    request->url[urllen] = '\0';
+-    strncat(request->url, at, length);
+-
+-    strncpy(request->protocol, at + length + 1, 8);
++    return append_text(&request->url, at, length, MAX_URL_LEN);
++}
+ 
++/* GlassOS: "RTSP" or "HTTP", then the "1.0" after the slash. This was read from the bytes after the URL, which may not
++ * have arrived yet. */
++static int
++on_protocol(llhttp_t *parser, const char *at, size_t length)
++{
++    http_request_t *request = parser->data;
++    size_t len = strlen(request->protocol);
++    if (length >= sizeof(request->protocol) - len) {
++        return -1;
++    }
++    memcpy(request->protocol + len, at, length);
++    request->protocol[len + length] = '\0';
+     return 0;
+ }
+ 
++static int
++on_protocol_complete(llhttp_t *parser)
++{
++    return on_protocol(parser, "/", 1);
++}
++
+ static int
+ on_header_field(llhttp_t *parser, const char *at, size_t length)
+ {
+@@ -71,52 +113,60 @@ on_header_field(llhttp_t *parser, const char *at, size_t length)
+ 
+     /* Allocate space for new field-value pair */
+     if (request->headers_index == request->headers_size) {
++        if (request->headers_size >= 2*MAX_HEADERS) {
++            return -1;
++        }
++        char **headers = realloc(request->headers,
++                                 (request->headers_size + 2)*sizeof(char*));
++        if (!headers) {
++            return -1;
++        }
++        request->headers = headers;
++        /* GlassOS: both strings exist from the start, so that an empty value is "" and not NULL */
++        request->headers[request->headers_index] = calloc(1, 1);
++        request->headers[request->headers_index+1] = calloc(1, 1);
+         request->headers_size += 2;
+-        request->headers = realloc(request->headers,
+-                                   request->headers_size*sizeof(char*));
+-        assert(request->headers);
+-        request->headers[request->headers_index] = NULL;
+-        request->headers[request->headers_index+1] = NULL;
+-    }
+-
+-    /* Allocate space in the current header string */
+-    if (request->headers[request->headers_index] == NULL) {
+-        request->headers[request->headers_index] = calloc(1, length + 1);
+-    } else {
+-        request->headers[request->headers_index] = realloc(
+-                request->headers[request->headers_index],
+-                strlen(request->headers[request->headers_index]) + length + 1
+-        );
++        if (!request->headers[request->headers_index] || !request->headers[request->headers_index+1]) {
++            return -1;
++        }
+     }
+-    assert(request->headers[request->headers_index]);
+ 
+-    strncat(request->headers[request->headers_index], at, length);
+-    return 0;
++    request->headers_len += length;
++    return append_text(&request->headers[request->headers_index], at, length,
++                       request->headers_len > MAX_HEADERS_LEN ? 0 : MAX_HEADERS_LEN);
+ }
+ 
++/* GlassOS: the name is complete: what follows is its value, also when that is empty and on_header_value never called */
+ static int
+-on_header_value(llhttp_t *parser, const char *at, size_t length)
++on_header_field_complete(llhttp_t *parser)
+ {
+     http_request_t *request = parser->data;
+ 
+     /* Check if our index is a field */
+-    if (request->headers_index%2 == 0) {
++    if (request->headers_index%2 == 0 && request->headers_index < request->headers_size) {
+         request->headers_index++;
+     }
++    return 0;
++}
++
++static int
++on_header_value(llhttp_t *parser, const char *at, size_t length)
++{
++    http_request_t *request = parser->data;
+ 
+-    /* Allocate space in the current header string */
+-    if (request->headers[request->headers_index] == NULL) {
+-        request->headers[request->headers_index] = calloc(1, length + 1);
+-    } else {
+-        request->headers[request->headers_index] = realloc(
+-                request->headers[request->headers_index],
+-                strlen(request->headers[request->headers_index]) + length + 1
+-        );
++    if (request->headers_index >= request->headers_size) {
++        return -1;
+     }
+-    assert(request->headers[request->headers_index]);
++    request->headers_len += length;
++    return append_text(&request->headers[request->headers_index], at, length,
++                       request->headers_len > MAX_HEADERS_LEN ? 0 : MAX_HEADERS_LEN);
++}
+ 
+-    strncat(request->headers[request->headers_index], at, length);
+-    return 0;
++/* GlassOS: refuses a body that is too long before any of it is read */
++static int
++on_headers_complete(llhttp_t *parser)
++{
++    return parser->content_length > MAX_BODY_LEN ? -1 : 0;
+ }
+ 
+ static int
+@@ -124,8 +174,22 @@ on_body(llhttp_t *parser, const char *at, size_t length)
+ {
+     http_request_t *request = parser->data;
+ 
+-    request->data = realloc(request->data, request->datalen + length);
+-    assert(request->data);
++    /* GlassOS: a chunked body does not say its length first */
++    if (length > (size_t) (MAX_BODY_LEN - request->datalen)) {
++        return -1;
++    }
++    if (request->datalen + (int) length > request->datasize) {
++        int datasize = request->datasize ? request->datasize : 1024;
++        while (datasize < request->datalen + (int) length) {
++            datasize *= 2;
++        }
++        char *data = realloc(request->data, datasize);
++        if (!data) {
++            return -1;
++        }
++        request->data = data;
++        request->datasize = datasize;
++    }
+ 
+     memcpy(request->data+request->datalen, at, length);
+     request->datalen += length;
+@@ -152,8 +216,13 @@ http_request_init(void)
+ 
+     llhttp_settings_init(&request->parser_settings);
+     request->parser_settings.on_url = &on_url;
++    request->parser_settings.on_protocol = &on_protocol;
++    request->parser_settings.on_protocol_complete = &on_protocol_complete;
++    request->parser_settings.on_version = &on_protocol;
+     request->parser_settings.on_header_field = &on_header_field;
++    request->parser_settings.on_header_field_complete = &on_header_field_complete;
+     request->parser_settings.on_header_value = &on_header_value;
++    request->parser_settings.on_headers_complete = &on_headers_complete;
+     request->parser_settings.on_body = &on_body;
+     request->parser_settings.on_message_complete = &on_message_complete;
+ 
+@@ -285,13 +354,13 @@ http_request_header_get_size(http_request_t *request, int *num_fields, size_t *m
+     if (num_fields) {
+         *num_fields = request->headers_size / 2;
+     }
+-    for (int i = 0; i < request->headers_size; i +=2) {
++    /* GlassOS: names and values; this skipped the values */
++    for (int i = 0; i < request->headers_size; i++) {
+         size_t len = strlen(request->headers[i]);
++        size_t *max_len = (i % 2 == 0 ? max_field_len : max_value_len);
+         total += len;
+-        if (i % 2 == 0 && max_field_len && len > *max_field_len) {
+-            *max_field_len = len;
+-        } else if (max_value_len && len > *max_value_len) {
+-            *max_value_len = len;
++        if (max_len && len > *max_len) {
++            *max_len = len;
+         }
+     }
+     return total;
+@@ -328,8 +397,10 @@ http_request_get_header_string(http_request_t *request, char **header_str)
+         }
+     }
+     char *str = (char *) calloc(len+1, sizeof(char));
+-    assert(str);
+     *header_str = str;
++    if (!str) {
++        return 0;
++    }
+     char *p = str;
+     int n = len + 1;
+     for (int i = 0; i < request->headers_size; i++) {
+@@ -347,7 +418,6 @@ http_request_get_header_string(http_request_t *request, char **header_str)
+             p++;
+         }
+     }
+-    assert(p == &(str[len]));
+     return len;
+ }
+ 
+diff --git a/lib/http_response.c b/lib/http_response.c
+index fc9c69d..46494d2 100644
+--- a/lib/http_response.c
++++ b/lib/http_response.c
+@@ -10,6 +10,10 @@
+  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  *  Lesser General Public License for more details.
++ *
++ *===================================================================
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ #include <stdlib.h>
+@@ -23,6 +27,7 @@
+ struct http_response_s {
+     int complete;
+     int disconnect;
++    int failed;       /* GlassOS: memory ran out: there is no response to send */
+ 
+     char *data;
+     int buffer_size;
+@@ -34,16 +39,24 @@ static void
+ http_response_add_data(http_response_t *response, const char *data, int datalen)
+ {
+     assert(response);
+-    assert(data);
+-    assert(datalen > 0);
++
++    /* GlassOS: nothing to add (as for a header without a value), or nothing to add it to */
++    if (response->failed || !data || datalen <= 0) {
++        return;
++    }
+ 
+     size_t newbufsize = response->buffer_size;
+     while (response->data_length + datalen > newbufsize) {
+         newbufsize *= 2;
+     }
+     if (newbufsize != response->buffer_size) {
+-        response->data = realloc(response->data, newbufsize);
+-        assert(response->data);
++        char *newdata = realloc(response->data, newbufsize);
++        if (!newdata) {
++            response->failed = 1;
++            response->disconnect = 1;
++            return;
++        }
++        response->data = newdata;
+         response->buffer_size = newbufsize;
+     }
+     memcpy(response->data+response->data_length, data, datalen);
+@@ -190,8 +203,8 @@ http_response_get_data(http_response_t *response, int *datalen)
+ {
+     assert(response);
+     assert(datalen);
+-    assert(response->complete);
+ 
+-    *datalen = response->data_length;
++    /* GlassOS: half a response is none */
++    *datalen = (response->complete && !response->failed) ? response->data_length : 0;
+     return response->data;
+ }
+diff --git a/lib/httpd.c b/lib/httpd.c
+index 56a3742..8b2bc86 100644
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -13,6 +13,8 @@
+  *
+  *===================================================================
+  * modified by fduncanh 2022-2026
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ #include <stdlib.h>
+@@ -130,7 +132,7 @@ httpd_get_connection_socket_by_type (httpd_t *httpd, connection_type_t type, int
+             }
+         }
+     }
+-    return 0;
++    return -1;   /* GlassOS: not 0, which is a socket like any other */
+ }
+ 
+ void *
+diff --git a/lib/pairing.c b/lib/pairing.c
+index 7d53dd1..e3b2b15 100644
+--- a/lib/pairing.c
++++ b/lib/pairing.c
+@@ -79,8 +79,11 @@ derive_key_internal(pairing_session_t *session, const unsigned char *salt, unsig
+     sha_ctx_t *ctx = sha_init();
+     sha_update(ctx, salt, saltlen);
+     sha_update(ctx, session->ecdh_secret, X25519_KEY_SIZE);
+-    sha_final(ctx, hash, NULL);
++    int ret = sha_final(ctx, hash, NULL);
+     sha_destroy(ctx);
++    if (ret < 0) {
++        return -1;
++    }
+ 
+     memcpy(key, hash, keylen);
+     return 0;
+@@ -96,15 +99,20 @@ pairing_init_generate(const char *device_id, const char *keyfile, int *result)
+     }
+ 
+     pairing->ed = ed25519_key_generate(device_id, keyfile, result);
++    if (!pairing->ed) {
++        free(pairing);
++        return NULL;
++    }
+ 
+     return pairing;
+ }
+ 
+-void
++/* GlassOS: returns 0, or -1 if there is no key to give */
++int
+ pairing_get_public_key(pairing_t *pairing, unsigned char public_key[ED25519_KEY_SIZE])
+ {
+     assert(pairing);
+-    ed25519_key_get_raw(public_key, pairing->ed);
++    return ed25519_key_get_raw(public_key, pairing->ed);
+ }
+ 
+ int
+@@ -133,6 +141,10 @@ pairing_session_init(pairing_t *pairing)
+     }
+ 
+     session->ed_ours = ed25519_key_copy(pairing->ed);
++    if (!session->ed_ours) {
++        free(session);
++        return NULL;
++    }
+ 
+     session->status = STATUS_INITIAL;
+     session->srp = NULL;
+@@ -170,12 +182,23 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
+         return -1;
+     }
+ 
++    /* GlassOS: the keys of an earlier handshake go first, and a key of theirs that is not one ends this handshake */
++    x25519_key_destroy(session->ecdh_theirs);
++    ed25519_key_destroy(session->ed_theirs);
++    x25519_key_destroy(session->ecdh_ours);
++    memset(session->ecdh_secret, 0, sizeof(session->ecdh_secret));
++    session->status = STATUS_SETUP;
++
+     session->ecdh_theirs = x25519_key_from_raw(ecdh_key);
+     session->ed_theirs = ed25519_key_from_raw(ed_key);
+ 
+     session->ecdh_ours = x25519_key_generate();
+ 
+-    x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs);
++    if (!session->ed_theirs ||
++        x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs) < 0) {
++        memset(session->ecdh_secret, 0, sizeof(session->ecdh_secret));
++        return -2;
++    }
+ 
+     session->status = STATUS_HANDSHAKE;
+     return 0;
+@@ -190,9 +213,7 @@ pairing_session_get_public_key(pairing_session_t *session, unsigned char ecdh_ke
+         return -1;
+     }
+ 
+-    x25519_key_get_raw(ecdh_key, session->ecdh_ours);
+-
+-    return 0;
++    return x25519_key_get_raw(ecdh_key, session->ecdh_ours);
+ }
+ 
+ 
+@@ -209,11 +230,16 @@ pairing_session_make_nonce(pairing_session_t *session, uint64_t *local_time, con
+     sha_ctx_t *ctx = sha_init();
+     sha_update(ctx, (const unsigned char *) local_time, sizeof(uint64_t));
+     sha_update(ctx, (const unsigned char *) client_data, strlen(client_data));
+-    sha_update(ctx, (const unsigned char *) session->ed_ours, ED25519_KEY_SIZE);
+-    sha_final(ctx, hash, NULL);
++    /* GlassOS: random bytes; this hashed 32 bytes of memory from the address of a key wrapper of 8 */
++    unsigned char random[ED25519_KEY_SIZE] = {0};
++    int ret = get_random_bytes(random, sizeof(random)) == 1 ? 0 : -3;
++    sha_update(ctx, random, sizeof(random));
++    if (sha_final(ctx, hash, NULL) < 0) {
++        ret = -3;
++    }
+     sha_destroy(ctx);
+     memcpy(nonce, hash, len);
+-    return 0;
++    return ret;
+ }  
+ 
+ static
+@@ -245,11 +271,14 @@ char *get_token(char **cursor, char *token_name, char start_char, char end_char)
+ bool
+ pairing_digest_verify(const char *method, const char * authorization, const char *password) {
+   /* RFC 2617 HTTP md5 Digest password authentication */
++    /* GlassOS: false, not a crash, when a part is missing or memory runs out */
++    if (!method || !authorization || !password) {
++        return false;
++    }
+     size_t authlen = strlen(authorization);
+     char *sentence = (char *) malloc(authlen + 1);
+     if (!sentence) {
+-        printf("Memory allocation failure (sentence)\n");
+-        exit(1);
++        return false;
+     }
+     memcpy(sentence, authorization, authlen);
+     *(sentence + authlen) = '\0';
+@@ -267,7 +296,10 @@ pairing_digest_verify(const char *method, const char * authorization, const char
+     const char *mthd = method;
+     int len = 0;
+     char *raw = NULL;
+-    bool authenticated;
++    char *hash1 = NULL;
++    char *hash2 = NULL;
++    char *result = NULL;
++    bool authenticated = false;
+ 
+ #ifdef test_digest
+     char testauth[] = "Digest username=\"Mufasa\","
+@@ -310,19 +342,22 @@ pairing_digest_verify(const char *method, const char * authorization, const char
+ 
+ #endif
+     
++    if (!username || !realm || !nonce || !uri || !response || (qop && (!nc || !cnonce))) {
++        goto finished;
++    }
++
+     /* H1 = H(username : realm : password ) */
+     len = strlen(username) + strlen(realm) + strlen(pwd) + 3;
+     raw = (char *) calloc(len, sizeof(char));
+     if (!raw) {
+-        printf("Memory allocation failure (raw)\n");
+-        exit(1);
++        goto finished;
+     }
+     strcat(raw, username);
+     strcat(raw, ":");
+     strcat(raw, realm);
+     strcat(raw, ":");
+     strcat(raw, pwd);   
+-    char *hash1 = get_md5(raw);
++    hash1 = get_md5(raw);
+     free (raw);    
+     
+ #ifdef test_digest
+@@ -333,14 +368,16 @@ pairing_digest_verify(const char *method, const char * authorization, const char
+     len = strlen(mthd) + strlen(uri) + 2;
+     raw  = (char *) calloc(len, sizeof(char));
+     if (!raw) {
+-        printf("Memory allocation failure (raw)\n");
+-        exit(1);
++        goto finished;
+     }
+     strcat(raw, mthd);
+     strcat(raw, ":");
+     strcat(raw, uri);
+-    char *hash2 = get_md5(raw);
++    hash2 = get_md5(raw);
+     free (raw);
++    if (!hash1 || !hash2) {
++        goto finished;
++    }
+ 
+ #ifdef test_digest
+     printf("hash2: should be %s, was:  %s\n", HA2, hash2);
+@@ -353,8 +390,7 @@ pairing_digest_verify(const char *method, const char * authorization, const char
+     }
+     raw = (char *) calloc(len, sizeof(char));
+     if (!raw) {
+-        printf("Memory allocation failure (raw)\n");
+-        exit(1);
++        goto finished;
+     }
+     strncat(raw, hash1, len - strlen(raw) - 1);
+     strncat(raw, ":", len - strlen(raw) - 1);
+@@ -369,16 +405,17 @@ pairing_digest_verify(const char *method, const char * authorization, const char
+         strncat(raw, ":", len - strlen(raw) - 1);  
+     }
+     strncat(raw, hash2, len - strlen(raw) - 1);
+-    free (hash1);
+-    free (hash2);
+-    char *result = get_md5(raw);
++    result = get_md5(raw);
+     free (raw);
+-    authenticated = (strcmp(result,response) ? false : true);
++    authenticated = (result && !strcmp(result,response));
+ 
+ #ifdef test_digest
+     printf("result: should be %s, was:  %s, authenticated is %s\n", response, result, (authenticated ? "true" : "false"));
+ #endif
+ 
++ finished:
++    free (hash1);
++    free (hash2);
+     free (result);
+     free(sentence);
+ 
+@@ -404,20 +441,23 @@ pairing_session_get_signature(pairing_session_t *session, unsigned char signatur
+     }
+ 
+     /* First sign the public ECDH keys of both parties */
+-    x25519_key_get_raw(sig_msg, session->ecdh_ours);
+-    x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_theirs);
+-
+-    ed25519_sign(signature, PAIRING_SIG_SIZE, sig_msg, PAIRING_SIG_SIZE, session->ed_ours);
++    if (x25519_key_get_raw(sig_msg, session->ecdh_ours) < 0 ||
++        x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_theirs) < 0 ||
++        ed25519_sign(signature, PAIRING_SIG_SIZE, sig_msg, PAIRING_SIG_SIZE, session->ed_ours) < 0) {
++        return -2;
++    }
+ 
+     /* Then encrypt the result with keys derived from the shared secret */
+-    derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key));
+-    derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv));
++    if (derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key)) < 0 ||
++        derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv)) < 0) {
++        return -2;
++    }
+ 
+     aes_ctx = aes_ctr_init(key, iv);
+-    aes_ctr_encrypt(aes_ctx, signature, signature, PAIRING_SIG_SIZE);
++    int ret = aes_ctr_encrypt(aes_ctx, signature, signature, PAIRING_SIG_SIZE);
+     aes_ctr_destroy(aes_ctx);
+ 
+-    return 0;
++    return ret < 0 ? -2 : 0;
+ }
+ 
+ int
+@@ -436,18 +476,27 @@ pairing_session_finish(pairing_session_t *session, const unsigned char signature
+     }
+ 
+     /* First decrypt the signature with keys derived from the shared secret */
+-    derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key));
+-    derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv));
++    if (derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key)) < 0 ||
++        derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv)) < 0) {
++        return -2;
++    }
+ 
+     aes_ctx = aes_ctr_init(key, iv);
+     /* One fake round for the initial handshake encryption */
+-    aes_ctr_encrypt(aes_ctx, sig_buffer, sig_buffer, PAIRING_SIG_SIZE);
+-    aes_ctr_encrypt(aes_ctx, signature, sig_buffer, PAIRING_SIG_SIZE);
++    int ret = aes_ctr_encrypt(aes_ctx, sig_buffer, sig_buffer, PAIRING_SIG_SIZE);
++    if (ret == 0) {
++        ret = aes_ctr_encrypt(aes_ctx, signature, sig_buffer, PAIRING_SIG_SIZE);
++    }
+     aes_ctr_destroy(aes_ctx);
++    if (ret < 0) {
++        return -2;
++    }
+ 
+     /* Then verify the signature with public ECDH keys of both parties */
+-    x25519_key_get_raw(sig_msg, session->ecdh_theirs);
+-    x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_ours);
++    if (x25519_key_get_raw(sig_msg, session->ecdh_theirs) < 0 ||
++        x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_ours) < 0) {
++        return -2;
++    }
+ 
+     if (!ed25519_verify(sig_buffer, PAIRING_SIG_SIZE, sig_msg, PAIRING_SIG_SIZE, session->ed_theirs)) {
+         return -2;
+@@ -628,7 +677,7 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+     sha_ctx_t *ctx = sha_init();
+     sha_update(ctx, (const unsigned char *) salt, strlen(salt));
+     sha_update(ctx, session->srp->session_key, SRP_SESSION_KEY_SIZE);
+-    sha_final(ctx, hash, NULL);
++    int ret = sha_final(ctx, hash, NULL);
+     sha_destroy(ctx);
+     memcpy(aesKey, hash, 16);
+ 
+@@ -636,7 +685,9 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+     ctx = sha_init();
+     sha_update(ctx, (const unsigned char *) salt, strlen(salt));
+     sha_update(ctx, session->srp->session_key, SRP_SESSION_KEY_SIZE);
+-    sha_final(ctx, hash, NULL);
++    if (sha_final(ctx, hash, NULL) < 0) {
++        ret = -1;
++    }
+     sha_destroy(ctx);
+     memcpy(aesIV, hash, 16);
+     aesIV[15]++;
+@@ -645,6 +696,10 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+     free(session->srp);
+     session->srp = NULL;
+ 
++    if (ret < 0) {
++        return -1;
++    }
++
+     /* decrypt client epk to authenticate client using auth_tag */
+     int pk_len_client  = gcm_decrypt(epk, ED25519_KEY_SIZE, pk, aesKey, aesIV, auth_tag);
+     if (pk_len_client != ED25519_KEY_SIZE) {
+@@ -657,7 +712,9 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
+     session->pair_setup = true;
+ 
+     /* encrypt server epk so client can also authenticate server using auth_tag */
+-    pairing_get_public_key(pairing, pk);
++    if (pairing_get_public_key(pairing, pk) < 0) {
++        return -1;
++    }
+ 
+     /* encryption  needs this previously undocumented additional "nonce" */
+     aesIV[15]++;
+diff --git a/lib/pairing.h b/lib/pairing.h
+index 2576c8e..f66194a 100644
+--- a/lib/pairing.h
++++ b/lib/pairing.h
+@@ -42,7 +42,7 @@ typedef struct pairing_s pairing_t;
+ typedef struct pairing_session_s pairing_session_t;
+ 
+ pairing_t *pairing_init_generate(const char *device_id, const char *keyfile, int *result);
+-void pairing_get_public_key(pairing_t *pairing, unsigned char public_key[ED25519_KEY_SIZE]);
++int pairing_get_public_key(pairing_t *pairing, unsigned char public_key[ED25519_KEY_SIZE]);
+ 
+ pairing_session_t *pairing_session_init(pairing_t *pairing);
+ void pairing_session_set_setup_status(pairing_session_t *session);
+diff --git a/lib/raop.c b/lib/raop.c
+index bd19f4c..f7e14d0 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -178,11 +178,17 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
+     logger_log(raop->logger, LOGGER_INFO, "Remote: %s", ip_address);
+ 
+     conn->local = (unsigned char *) malloc(locallen);
+-    assert(conn->local);
+-    memcpy(conn->local, local, locallen);
+-
+     conn->remote = (unsigned char *) malloc(remotelen);
+-    assert(conn->remote);
++    if (!local || !remote || !conn->local || !conn->remote) {
++        /* GlassOS: httpd then closes the socket */
++        free(conn->local);
++        free(conn->remote);
++        pairing_session_destroy(conn->session);
++        fairplay_destroy(conn->fairplay);
++        free(conn);
++        return NULL;
++    }
++    memcpy(conn->local, local, locallen);
+     memcpy(conn->remote, remote, remotelen);
+ 
+     conn->zone_id = zone_id;
+@@ -204,6 +210,23 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
+     return conn;
+ }
+ 
++/* GlassOS: logs a binary plist as text, without its data; this was in two places, and took for granted that the plist
++ * can be read */
++static void
++log_plist(raop_t *raop, const char *data, int datalen) {
++    plist_t root_node = NULL;
++    char *plist_xml = NULL;
++    uint32_t plist_len = 0;
++    plist_from_bin(data, datalen, &root_node);
++    plist_to_xml(root_node, &plist_xml, &plist_len);
++    char *stripped_xml = utils_strip_data_from_plist_xml(plist_xml);
++    logger_log(raop->logger, LOGGER_DEBUG, "%s",
++               (stripped_xml ? stripped_xml : plist_xml ? plist_xml : "(a plist that cannot be read)"));
++    free(stripped_xml);
++    plist_mem_free(plist_xml);
++    plist_free(root_node);
++}
++
+ /* GlassOS: what a sender may ask for before it is paired, when the receiver requires the PIN */
+ static bool
+ request_needs_no_pin(const char *method, const char *url, const char *protocol) {
+@@ -250,11 +273,36 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     const char *method = http_request_get_method(request);
+     const char *url = http_request_get_url(request);
+     const char *protocol = http_request_get_protocol(request);
++    char *cseq = NULL;
++    char cseq_buf[11] = {0};
+ 
+-    if (!method  || !url || !protocol) {
++    /* GlassOS: every request gets a response, and every way out of here goes through "finish": a response that is not
++     * finished cannot be sent */
++    *response = http_response_create();
++    if (!*response) {
+         return;
+     }
+ 
++    if (!method  || !url || !protocol) {
++        http_response_init(*response, "RTSP/1.0", 400, "Bad Request");
++        http_response_set_disconnect(*response, 1);
++        goto finish;
++    }
++
++    /* handle CSeq header carefully, as it will be included in response: value should be non-negative int */
++    const char *cseq_req = http_request_get_header(request, "CSeq");
++    if (cseq_req) {
++        int cseq_val = parse_int(cseq_req);
++        if (cseq_val < 0) {
++            logger_log(raop->logger, LOGGER_ERR, "rejecting request with invalid CSeq value %s", cseq_req);
++            http_response_init(*response, protocol, 400, "Bad Request");
++            http_response_set_disconnect(*response, 1);
++            goto finish;   //CSeq header field had invalid value
++        }
++        snprintf(cseq_buf, sizeof(cseq_buf), "%u", (unsigned int) cseq_val);
++        cseq = cseq_buf;
++    }
++
+ #define MAX_HDR_FIELDS 20
+ #define MAX_HDR_FIELD_LEN 64
+ #define MAX_HDR_VALUE_LEN 1024
+@@ -266,36 +314,26 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+         logger_log(raop->logger, LOGGER_ERR, "rejecting request with overlong headers: %d fields,"
+                    "max field_name length %d, max field value length %d",
+                    num_fields, (int) max_field_len, (int) max_value_len);
+-        *response = http_response_create();
+         http_response_init(*response, protocol, 431, "Request Header Fields Too Large");
+-        return;
+-    }
+-
+-    /* handle CSeq header carefully, as it will be included in response: value should be non-negative int */
+-    char *cseq = NULL;
+-    char cseq_buf[11] = {0};
+-    const char *cseq_req = http_request_get_header(request, "CSeq");
+-    if (cseq_req) {
+-        int cseq_val = parse_int(cseq_req);
+-        if (cseq_val < 0) {
+-            logger_log(raop->logger, LOGGER_ERR, "rejecting request with invalid CSeq value %s", cseq_req);
+-            return;   //CSeq header field had invalid value
+-        }
+-        snprintf(cseq_buf, sizeof(cseq_buf), "%u", (unsigned int) cseq_val);
+-        cseq = cseq_buf;
++        goto finish;
+     }
+ 
+     /* ¨identify if request is a response to a BLE beacon */    
+     bool ble = false;
+-    if (!strcmp(protocol,"RTSP/1.0") && !cseq  && (strstr(url, "txtAirPlay") || strstr(url, "txtRAOP") )) {
++    if (!strcmp(protocol,"RTSP/1.0") && !strcmp(method, "GET") && !cseq && strstr(url, "/info") &&
++        (strstr(url, "txtAirPlay") || strstr(url, "txtRAOP") )) {
+         logger_log(raop->logger, LOGGER_INFO, "response to Bluetooth LE beacon advertisement received)");
+         ble = true;
+     }
+ 
+  /* this rejects messages from _airplay._tcp for video streaming protocol unless bool raop->hls_support is true*/   
+-    if (!cseq && !raop->hls_support && !ble) {
+-        logger_log(raop->logger, LOGGER_INFO, "ignoring AirPlay video streaming request (use option -hls to activate HLS support)");
+-        return;
++    /* GlassOS: all of them: HTTP/1.1 with a CSeq passed as RTSP here, and reached the video handlers. They get an
++     * answer now, before anything else is done with them. */
++    if (!raop->hls_support && !ble && (!cseq || strcmp(protocol, "RTSP/1.0"))) {
++        logger_log(raop->logger, LOGGER_INFO, "refusing AirPlay video streaming request (use option -hls to activate HLS support)");
++        http_response_init(*response, protocol[0] ? protocol : "RTSP/1.0", 501, "Not Implemented");
++        http_response_set_disconnect(*response, 1);
++        goto finish;
+     }
+ 
+     const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
+@@ -308,7 +346,6 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     bool authorized = (!raop->use_pin || conn->authorized);
+     if (!authorized && !request_needs_no_pin(method, url, protocol)) {
+         logger_log(raop->logger, LOGGER_ERR, "rejecting %s %s: this client has not given the PIN", method, url);
+-        *response = http_response_create();
+         http_response_init(*response, protocol, 470, "Client Authentication Failure");
+         goto finish;
+     }
+@@ -328,7 +365,6 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                     }
+                 } else {
+                     logger_log(raop->logger, LOGGER_WARNING, "rejecting new connection request from %s", ipaddr);
+-                    *response = http_response_create();
+                     http_response_init(*response, protocol, 409, "Conflict: Server is connected to another client");
+                     goto finish;
+                 }
+@@ -342,11 +378,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+             /* GlassOS: a request that needs no PIN: left unclassified */
+         } else if (client_session_id) {
+             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type AirPlay", ptr);            
+-            httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
+-            conn->connection_type = CONNECTION_TYPE_AIRPLAY;
+             conn->client_session_id = (char *) calloc(strlen(client_session_id) + 1, sizeof(char));
+-            assert(conn->client_session_id);
++            if (!conn->client_session_id) {
++                http_response_init(*response, protocol, 500, "Internal Server Error");
++                goto finish;
++            }
+             memcpy(conn->client_session_id, client_session_id, strlen(client_session_id));
++            httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
++            conn->connection_type = CONNECTION_TYPE_AIRPLAY;
+             /* airplay video has been requested: shut down any running RAOP udp services */
+             raop_conn_t *raop_conn = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
+             if (raop_conn) {
+@@ -365,7 +404,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                 }
+ 
+                 raop_ntp_t *raop_ntp = raop_conn->raop_ntp;
+-                if (raop_rtp) {
++                if (raop_ntp) {
+                     logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping NTP time"
+                                " service on RAOP connection %p", raop_conn);
+                     raop_ntp_stop(raop_ntp);
+@@ -381,7 +420,6 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     }
+ 
+     /* this response code and message  will be modified by the handler if necessary */
+-    *response = http_response_create();
+     http_response_init(*response, protocol, 200, "OK");
+ 
+     /* is this really necessary? or is it obsolete? (added for all RTSP requests EXCEPT "RECORD") */
+@@ -416,28 +454,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+             if (request_datalen > 0) {
+                 /* logger has a buffer limit of 4096 */
+                 if (data_is_plist) {
+-                    plist_t req_root_node = NULL;
+-                    plist_from_bin(request_data, request_datalen, &req_root_node);
+-                    char * plist_xml = NULL;
+-                    char * stripped_xml = NULL;
+-                    uint32_t plist_len = 0;
+-                    plist_to_xml(req_root_node, &plist_xml, &plist_len);
+-                    stripped_xml = utils_strip_data_from_plist_xml(plist_xml);
+-                    logger_log(raop->logger, LOGGER_DEBUG, "%s", (stripped_xml ? stripped_xml : plist_xml));
+-                    if (stripped_xml) {
+-                        free(stripped_xml);
+-                    }
+-                    if (plist_xml) {
+-                        plist_mem_free(plist_xml);
+-                    }
+-                    plist_free(req_root_node);
++                    log_plist(raop, request_data, request_datalen);
+                 } else if (data_is_text) {
+                     char *data_str = utils_data_to_text((char *) request_data, request_datalen);
+-                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);                    
++                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
+                     free(data_str);
+                 } else {
+                     char *data_str =  utils_data_to_string((unsigned char *) request_data, request_datalen, 16);
+-                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);
++                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
+                     free(data_str);
+                 }
+             }
+@@ -447,8 +471,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+         free(header_str);
+     }
+     
+-    if (client_session_id) {
+-        assert(!strcmp(client_session_id, conn->client_session_id));
++    /* GlassOS: only a video connection has a session id to compare; a mirroring one may send the header too */
++    if (client_session_id && conn->client_session_id && strcmp(client_session_id, conn->client_session_id)) {
++        logger_log(raop->logger, LOGGER_ERR, "rejecting request with another X-Apple-Session-ID");
++        http_response_init(*response, protocol, 400, "Bad Request");
++        goto finish;
+     }
+ 
+     logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
+@@ -549,43 +576,31 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+     } else {
+         len -= 2;
+     }
+-    header_str =  utils_data_to_text(data, len);
+-    bool data_is_plist = (strstr(header_str,"apple-binary-plist") != NULL);
+-    bool data_is_text = (strstr(header_str,"text/") != NULL ||
+-                         strstr(header_str, "x-mpegURL") != NULL);
++    char *res_header_str = utils_data_to_text(data, len);
++    bool data_is_plist = (res_header_str && strstr(res_header_str,"apple-binary-plist") != NULL);
++    bool data_is_text = (res_header_str && (strstr(res_header_str,"text/") != NULL ||
++                         strstr(res_header_str, "x-mpegURL") != NULL));
+ 
+-    if (!logger_debug) {
+-        char *ptr = strchr(header_str, '\n');
+-        *(++ptr) = '\0';
++    if (!logger_debug && res_header_str) {
++        char *ptr = strchr(res_header_str, '\n');
++        if (ptr) {
++            *(++ptr) = '\0';
++        }
+     }
+-    logger_log(raop->logger, LOGGER_DEBUG, "%s", header_str);
+-    free(header_str);
++    logger_log(raop->logger, LOGGER_DEBUG, "%s", res_header_str ? res_header_str : "");
++    free(res_header_str);
+     if (response_data) {
+         if (response_datalen > 0 && logger_debug) {
+             /* logger has a buffer limit of 4096 */
+             if (data_is_plist) {
+-                plist_t res_root_node = NULL;
+-                plist_from_bin(response_data, response_datalen, &res_root_node);
+-                char * plist_xml = NULL;
+-                char * stripped_xml = NULL;
+-                uint32_t plist_len;
+-                plist_to_xml(res_root_node, &plist_xml, &plist_len);
+-                stripped_xml = utils_strip_data_from_plist_xml(plist_xml);
+-                logger_log(raop->logger, LOGGER_DEBUG, "%s", (stripped_xml ? stripped_xml : plist_xml));
+-                if (stripped_xml) {
+-                    free(stripped_xml);
+-                }
+-                if (plist_xml) {
+-                    plist_mem_free(plist_xml);
+-                }
+-                plist_free(res_root_node);
++                log_plist(raop, response_data, response_datalen);
+             } else if (data_is_text) {
+                 char *data_str = utils_data_to_text((char*) response_data, response_datalen);
+-                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);                    
++                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
+                 free(data_str);
+             } else {
+                 char *data_str = utils_data_to_string((unsigned char *) response_data, response_datalen, 16);
+-                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);
++                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
+                 free(data_str);
+             }
+         }
+@@ -612,17 +627,8 @@ conn_destroy(void *ptr) {
+         raop->callbacks.conn_destroy(raop->callbacks.cls);
+     }
+ 
+-    if (conn->raop_rtp) {
+-        /* This is done in case TEARDOWN was not called */
+-        raop_rtp_destroy(conn->raop_rtp);
+-    }
+-    if (conn->raop_rtp_mirror) {
+-        /* This is done in case TEARDOWN was not called */
+-        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
+-    }
+-    if (conn->raop_ntp) {
+-        raop_ntp_destroy(conn->raop_ntp);
+-    }
++    /* This is done in case TEARDOWN was not called */
++    raop_conn_destroy_session(conn);
+ 
+     if (raop->callbacks.video_flush) {
+         raop->callbacks.video_flush(raop->callbacks.cls);
+@@ -662,6 +668,10 @@ raop_init(raop_callbacks_t *callbacks) {
+ 
+     /* Initialize the logger */
+     raop->logger = logger_init();
++    if (!raop->logger) {
++        free(raop);
++        return NULL;
++    }
+ 
+     /* Copy callbacks structure */
+     memcpy(&raop->callbacks, callbacks, sizeof(raop_callbacks_t));
+@@ -723,9 +733,15 @@ raop_init2(raop_t *raop, int nohold, const char *device_id, const char *keyfile)
+     strncpy(raop->pk_str, PK, 2*ED25519_KEY_SIZE);
+ #else
+     unsigned char public_key[ED25519_KEY_SIZE] = { '\0' };
+-    pairing_get_public_key(pairing, public_key);
++    if (pairing_get_public_key(pairing, public_key) < 0) {
++        logger_log(raop->logger, LOGGER_ERR, "failed to read the public key for pairing");
++        pairing_destroy(pairing);
++        return -1;
++    }
+     char *pk_str = utils_hex_to_string(public_key, ED25519_KEY_SIZE);
+-    strncpy(raop->pk_str, (const char *) pk_str, 2*ED25519_KEY_SIZE);
++    if (pk_str) {
++        strncpy(raop->pk_str, (const char *) pk_str, 2*ED25519_KEY_SIZE);
++    }
+     free(pk_str);
+ #endif
+     if (new_key) {
+@@ -887,7 +903,9 @@ raop_set_lang(raop_t *raop, const char *lang) {
+     }
+     if (lang && strlen(lang)) {
+         raop->lang = (char *) calloc(strlen(lang) + 1, sizeof(char));
+-        memcpy(raop->lang, lang, strlen(lang));
++        if (raop->lang) {
++            memcpy(raop->lang, lang, strlen(lang));
++        }
+     }
+ }
+ 
+@@ -938,7 +956,9 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
+ 
+ void raop_handle_eos(raop_t *raop) {
+     int id = raop->current_video;
+-    assert (id >= 0);
++    if (id < 0) {
++        return;
++    }
+     raop_destroy_airplay_video(raop, id);
+     raop->current_video = -1;
+     raop->video_play_conn = NULL;
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index 4265b15..7e8f933 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -117,22 +117,24 @@ raop_handler_info(raop_conn_t *conn,
+     /* deviceID is the physical hardware address, and will not change */
+     int hw_addr_raw_len = 0;
+     const char *hw_addr_raw = dnssd_get_hw_addr(raop->dnssd, &hw_addr_raw_len);
+-    char *hw_addr = calloc(1, 3 * hw_addr_raw_len);
++    /* GlassOS: on the stack; this and the public key below were used without a check whether there was memory */
++    char hw_addr[3 * MAX_HWADDR_LEN] = { '\0' };
+     //int hw_addr_len =
+-    utils_hwaddr_airplay(hw_addr, 3 * hw_addr_raw_len, hw_addr_raw, hw_addr_raw_len);
++    utils_hwaddr_airplay(hw_addr, sizeof(hw_addr), hw_addr_raw, hw_addr_raw_len);
+     plist_t device_id_node = plist_new_string(hw_addr);
+     plist_dict_set_item(res_node, "deviceID", device_id_node);
+ 
+     plist_t mac_address_node = plist_new_string(hw_addr);
+     plist_dict_set_item(res_node, "macAddress", mac_address_node);
+-    free(hw_addr);
+    
+     /* Persistent Public Key */
+     int pk_len = 0;
+     char *pk = utils_parse_hex(raop->pk_str, strlen(raop->pk_str), &pk_len);
+-    plist_t pk_node = plist_new_data(pk, pk_len);
+-    plist_dict_set_item(res_node, "pk", pk_node);
+-    free(pk);
++    if (pk) {
++        plist_t pk_node = plist_new_data(pk, pk_len);
++        plist_dict_set_item(res_node, "pk", pk_node);
++        free(pk);
++    }
+ 
+     uint64_t features = dnssd_get_airplay_features(raop->dnssd);
+     plist_t features_node = plist_new_uint(features);
+@@ -598,7 +600,10 @@ raop_handler_pairsetup(raop_conn_t *conn,
+         return;
+     }
+ 
+-    pairing_get_public_key(raop->pairing, public_key);
++    if (pairing_get_public_key(raop->pairing, public_key) < 0) {
++        logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 public key");
++        return;
++    }
+     /* GlassOS: this needs no PIN, so with one it changes nothing: pair-verify still looks for a registered client */
+     if (!raop->use_pin) {
+         pairing_session_set_setup_status(conn->session);
+@@ -659,15 +664,18 @@ raop_handler_pairverify(raop_conn_t *conn,
+         if (raop->use_pin && !conn->authorized && !conn->verify_registered) {
+             return;
+         }
+-        /* We can fall through these errors, the result will just be garbage... */
++        /* GlassOS: these errors no longer fall through: a key without a shared secret is refused */
+         if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
+             logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
++            goto authentication_failed;
+         }
+         if (pairing_session_get_public_key(conn->session, public_key)) {
+             logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
++            goto authentication_failed;
+         }
+         if (pairing_session_get_signature(conn->session, signature)) {
+             logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 signature");
++            goto authentication_failed;
+         }
+         *response_data = calloc(1, sizeof(public_key) + sizeof(signature));
+         if (*response_data) {
+@@ -699,6 +707,10 @@ raop_handler_pairverify(raop_conn_t *conn,
+         http_response_add_header(response, "Content-Type", "application/octet-stream");
+         break;
+     }
++    return;
++ authentication_failed:
++    conn->verify_registered = false;
++    http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+ }
+ 
+ static void
+@@ -749,6 +761,24 @@ raop_handler_options(raop_conn_t *conn,
+     http_response_add_header(response, "Public", "SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER");
+ }
+ 
++/* GlassOS: ends the connection's session, if it has one: the streams first, since they use the clock */
++static void
++raop_conn_destroy_session(raop_conn_t *conn)
++{
++    if (conn->raop_rtp) {
++        raop_rtp_destroy(conn->raop_rtp);
++        conn->raop_rtp = NULL;
++    }
++    if (conn->raop_rtp_mirror) {
++        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
++        conn->raop_rtp_mirror = NULL;
++    }
++    if (conn->raop_ntp) {
++        raop_ntp_destroy(conn->raop_ntp);
++        conn->raop_ntp = NULL;
++    }
++}
++
+ static void
+ raop_handler_setup(raop_conn_t *conn,
+                    http_request_t *request, http_response_t *response,
+@@ -782,6 +812,10 @@ raop_handler_setup(raop_conn_t *conn,
+ 	
+     // For the response
+     plist_t res_root_node = plist_new_dict();
++    char *deviceID = NULL;
++    /* GlassOS: what is wrong with a SETUP that fails, see setup_failed below */
++    int error_code = 400;
++    const char *error_text = "Bad Request";
+ 
+     if (PLIST_IS_DATA(req_eiv_node) && PLIST_IS_DATA(req_ekey_node)) {
+         // The first SETUP call that initializes keys and timing
+@@ -794,11 +828,9 @@ raop_handler_setup(raop_conn_t *conn,
+ 
+         // First setup
+ 
+-        char *deviceID = NULL;
+         plist_t req_deviceid_node = plist_dict_get_item(req_root_node, "deviceID");
+         plist_get_string_val(req_deviceid_node, &deviceID);  
+ 
+-
+         /* RFC2617 Digest authentication (md5 hash) of uxplay client-access password, if set */
+         if (!conn->authenticated && raop->callbacks.passwd) {
+             size_t pin_len = 4;
+@@ -806,7 +838,7 @@ raop_handler_setup(raop_conn_t *conn,
+             authorization = http_request_get_header(request, "Authorization");
+             if (!authorization) {
+                 // if random_pw is set, but client has changed, unset it 
+-                if (raop->random_pw && strncmp(raop->random_pw + pin_len + 1,  deviceID, 17)) {
++                if (raop->random_pw && strncmp(raop->random_pw + pin_len + 1,  deviceID ? deviceID : "", 17)) {
+                     free(raop->random_pw);
+                     raop->random_pw = NULL;
+                 }
+@@ -831,7 +863,7 @@ raop_handler_setup(raop_conn_t *conn,
+                     char *pin = raop->random_pw;
+                     snprintf(pin, pin_len + 1, "%04u", pin_4 % 10000);
+                     pin[pin_len] = '\0';
+-                    snprintf(pin + pin_len + 1, 18, "%s", deviceID);
++                    snprintf(pin + pin_len + 1, 18, "%s", deviceID ? deviceID : "");
+                 } else {
+                     logger_log(raop->logger, LOGGER_ERR, "Failed to allocate raop->random_pw");
+                 }
+@@ -851,8 +883,10 @@ raop_handler_setup(raop_conn_t *conn,
+                 char nonce_string[33] = { '\0' };
+                 //bool stale = false;  //not implemented
+                 if (len && authorization) {
+-                    const char *ptr = strstr(authorization, "nonce=\"") +  strlen("nonce=\"");
+-                    strncpy(nonce_string, ptr, 32);
++                    const char *ptr = strstr(authorization, "nonce=\"");
++                    if (ptr) {
++                        strncpy(nonce_string, ptr + strlen("nonce=\""), 32);
++                    }
+                     const char *method = http_request_get_method(request);
+                     conn->authenticated = pairing_digest_verify(method, authorization, password);
+ 		    if (!conn->authenticated) {
+@@ -864,10 +898,10 @@ raop_handler_setup(raop_conn_t *conn,
+                     }
+                     if (conn->authenticated) {
+                         //printf("initial authenticatication OK\n");
+-                        conn->authenticated = conn->authenticated && !strcmp(nonce_string, raop->nonce);
++                        conn->authenticated = raop->nonce && !strcmp(nonce_string, raop->nonce);
+                         if (!conn->authenticated) {
+                             logger_log(raop->logger, LOGGER_INFO, "authentication rejected (nonce mismatch) %s %s",
+-                                       nonce_string, raop->nonce);
++                                       nonce_string, raop->nonce ? raop->nonce : "");
+                         }			
+                     }
+                     if (conn->authenticated && raop->random_pw) {
+@@ -886,16 +920,25 @@ raop_handler_setup(raop_conn_t *conn,
+                     unsigned char nonce[16] = { '\0' };
+                     int len = 16;
+                     uint64_t now = raop_ntp_get_local_time();
+-                    assert (!pairing_session_make_nonce(conn->session, &now, url, nonce, len));
++                    /* GlassOS: this was inside an assert, so a release build did not do it: the nonce was all zeros */
++                    int ret = pairing_session_make_nonce(conn->session, &now, url, nonce, len);
+                     if (raop->nonce) {
+                         free(raop->nonce);
+                     }
+-                    raop->nonce = utils_hex_to_string(nonce, len);
++                    raop->nonce = ret < 0 ? NULL : utils_hex_to_string(nonce, len);
++                    if (!raop->nonce) {
++                        error_code = 500;
++                        error_text = "Internal Server Error";
++                        goto setup_failed;
++                    }
+                     char response_text[80] = "Digest realm=\"raop\", nonce=\"";
+                     strncat(response_text, raop->nonce, 80 - strlen(response_text) - 1);
+                     strncat(response_text, "\"", 80 - strlen(response_text) - 1);
+                     http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
+                     http_response_add_header(response, "WWW-Authenticate", response_text);
++                    plist_mem_free(deviceID);
++                    plist_free(res_root_node);
++                    plist_free(req_root_node);
+                     return;
+                 }
+             }
+@@ -936,9 +979,15 @@ raop_handler_setup(raop_conn_t *conn,
+         }
+ 
+         plist_get_data_val(req_eiv_node, &eiv, &eiv_len);
++        logger_log(raop->logger, LOGGER_DEBUG, "eiv_len = %llu", eiv_len);
++        /* GlassOS: these two have one length only, and are copied as if they had it */
++        if (!eiv || eiv_len != sizeof(aesiv)) {
++            logger_log(raop->logger, LOGGER_ERR, "SETUP with an eiv of %llu bytes", eiv_len);
++            free(eiv);
++            goto setup_failed;
++        }
+         memcpy(aesiv, eiv, 16);
+         free(eiv);	
+-        logger_log(raop->logger, LOGGER_DEBUG, "eiv_len = %llu", eiv_len);
+         if (logger_debug) {
+             char* str = utils_data_to_string(aesiv, 16, 16);
+             logger_log(raop->logger, LOGGER_DEBUG, "16 byte aesiv (needed for AES-CBC audio decryption iv):\n%s", str);
+@@ -948,9 +997,14 @@ raop_handler_setup(raop_conn_t *conn,
+         char* ekey = NULL;
+         uint64_t ekey_len = 0;
+         plist_get_data_val(req_ekey_node, &ekey, &ekey_len);
++        logger_log(raop->logger, LOGGER_DEBUG, "ekey_len = %llu", ekey_len);
++        if (!ekey || ekey_len != sizeof(eaeskey)) {
++            logger_log(raop->logger, LOGGER_ERR, "SETUP with an ekey of %llu bytes", ekey_len);
++            free(ekey);
++            goto setup_failed;
++        }
+         memcpy(eaeskey,ekey,72);
+         free(ekey);
+-        logger_log(raop->logger, LOGGER_DEBUG, "ekey_len = %llu", ekey_len);
+         // eaeskey is 72 bytes, aeskey is 16 bytes
+         if (logger_debug) {
+             char *str = utils_data_to_string((unsigned char *) eaeskey, ekey_len, 16);
+@@ -959,6 +1013,11 @@ raop_handler_setup(raop_conn_t *conn,
+         }
+         int ret = fairplay_decrypt(conn->fairplay, (unsigned char*) eaeskey, aeskey);
+         logger_log(raop->logger, LOGGER_DEBUG, "fairplay_decrypt ret = %d", ret);
++        if (ret < 0) {
++            /* GlassOS: without the key (no fp-setup before this) no stream could be decrypted */
++            logger_log(raop->logger, LOGGER_ERR, "SETUP without a completed fp-setup");
++            goto setup_failed;
++        }
+         if (logger_debug) {
+             char *str = utils_data_to_string(aeskey, 16, 16);
+             logger_log(raop->logger, LOGGER_DEBUG, "16 byte aeskey (fairplay-decrypted from ekey):\n%s", str);
+@@ -1002,8 +1061,13 @@ raop_handler_setup(raop_conn_t *conn,
+                 sha_ctx_t *ctx = sha_init();
+                 sha_update(ctx, eaeskey, 16);
+                 sha_update(ctx, ecdh_secret, 32);
+-                sha_final(ctx, eaeskey, NULL);
++                ret = sha_final(ctx, eaeskey, NULL);
+                 sha_destroy(ctx);
++                if (ret < 0) {
++                    error_code = 500;
++                    error_text = "Internal Server Error";
++                    goto setup_failed;
++                }
+                 memcpy(aeskey, eaeskey, 16);
+                 if (logger_debug) {
+                     char *str = utils_data_to_string(aeskey, 16, 16);
+@@ -1060,9 +1124,8 @@ raop_handler_setup(raop_conn_t *conn,
+         }
+         unsigned short timing_lport = raop->timing_lport;
+ 
+-        conn->raop_ntp = NULL;
+-        conn->raop_rtp = NULL;
+-        conn->raop_rtp_mirror = NULL;
++        /* GlassOS: a second SETUP with keys starts a new session: the first one's threads and sockets go with it */
++        raop_conn_destroy_session(conn);
+         char remote[40] = { 0 };
+         int len = utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, remote, (int) sizeof(remote));
+         if (!len || len > (int) sizeof(remote)) {
+@@ -1070,16 +1133,26 @@ raop_handler_setup(raop_conn_t *conn,
+             logger_log(raop->logger, LOGGER_ERR, "failed to extract valid client ip address:\n"
+                        "*** UxPlay will be unable to send communications to client.\n"
+                        "*** address length %d, zone_id %u address data:\n%sparser returned \"%s\"\n",
+-                       conn->remotelen, conn->zone_id, str, remote);
++                       conn->remotelen, conn->zone_id, str ? str : "", remote);
+             free(str);
+         }
+         conn->raop_ntp = raop_ntp_init(raop->logger, &raop->callbacks, remote,
+                                        conn->remotelen, (unsigned short) timing_rport, &time_protocol);
+-        raop_ntp_start(conn->raop_ntp, &timing_lport);
+-        conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
+-                                       remote, conn->remotelen, aeskey, aesiv);
+-        conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
+-                                                     conn->raop_ntp, remote, conn->remotelen, aeskey);
++        if (conn->raop_ntp) {
++            raop_ntp_start(conn->raop_ntp, &timing_lport);
++            conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
++                                           remote, conn->remotelen, aeskey, aesiv);
++            conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
++                                                         conn->raop_ntp, remote, conn->remotelen, aeskey);
++        }
++        /* GlassOS: a client address that cannot be parsed, or no memory */
++        if (!conn->raop_ntp || !conn->raop_rtp || !conn->raop_rtp_mirror) {
++            logger_log(raop->logger, LOGGER_ERR, "SETUP failed to start a session");
++            raop_conn_destroy_session(conn);
++            error_code = 500;
++            error_text = "Internal Server Error";
++            goto setup_failed;
++        }
+ 
+         /* the event port is not used in mirror mode or audio mode */
+         unsigned short event_port = 0;
+@@ -1100,7 +1173,7 @@ raop_handler_setup(raop_conn_t *conn,
+         for (int i = 0; i < count; i++) {
+             plist_t req_stream_node = plist_array_get_item(req_streams_node, i);
+             plist_t req_stream_type_node = plist_dict_get_item(req_stream_node, "type");
+-            uint64_t type;
++            uint64_t type = 0;
+             plist_get_uint_val(req_stream_type_node, &type);
+             logger_log(raop->logger, LOGGER_DEBUG, "type = %llu", type);
+ 
+@@ -1217,6 +1290,14 @@ raop_handler_setup(raop_conn_t *conn,
+     plist_free(res_root_node);
+     plist_free(req_root_node);
+     http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
++    return;
++
++    /* GlassOS: no ports in the answer, and no session: an earlier one goes on if this SETUP was refused for its keys */
++ setup_failed:
++    plist_mem_free(deviceID);
++    plist_free(res_root_node);
++    plist_free(req_root_node);
++    http_response_init(response, "RTSP/1.0", error_code, error_text);
+ }
+ 
+ static void
+@@ -1424,9 +1505,9 @@ raop_handler_teardown(raop_conn_t *conn,
+     plist_t req_streams_node = plist_dict_get_item(req_root_node, "streams");
+     /* Process stream teardown requests */
+     if (PLIST_IS_ARRAY(req_streams_node)) {
+-        uint64_t val = 0;
+         int count = plist_array_get_size(req_streams_node);
+         for (int i = 0; i < count; i++) {
++            uint64_t val = 0;
+             plist_t req_stream_node = plist_array_get_item(req_streams_node,i);
+             plist_t req_stream_type_node = plist_dict_get_item(req_stream_node, "type");
+             plist_get_uint_val(req_stream_type_node, &val);
+diff --git a/lib/srp.c b/lib/srp.c
+index 7bd066f..98b444a 100644
+--- a/lib/srp.c
++++ b/lib/srp.c
+@@ -41,7 +41,6 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdio.h>
+-#include <assert.h>
+ #include <openssl/bn.h>
+ #include <openssl/evp.h>
+ #include <openssl/err.h>
+@@ -208,18 +207,23 @@ static struct NGHex global_Ng_constants[] = {
+ };
+ 
+ 
++static void delete_ng( NGConstant * ng );
++
+ static NGConstant * new_ng( SRP_NGType ng_type, const char * n_hex, const char * g_hex )
+ {
++    /* GlassOS: returns 0 on failure */
+     NGConstant * ng   = (NGConstant *) malloc( sizeof(NGConstant) );
+     if (!ng) {
+-        printf("Memory allocation failure (ng)\n");
+-        exit(1);
++        return 0;
+     }
+     ng->N             = BN_new();
+     ng->g             = BN_new();
+ 
+-    if( !ng || !ng->N || !ng->g )
++    if( !ng->N || !ng->g )
++    {
++       delete_ng( ng );
+        return 0;
++    }
+ 
+     if ( ng_type != SRP_NG_CUSTOM )
+     {
+@@ -229,8 +233,11 @@ static NGConstant * new_ng( SRP_NGType ng_type, const char * n_hex, const char *
+         n_hex = global_Ng_constants[ idx ].n_hex;
+         g_hex = global_Ng_constants[ idx ].g_hex;
+     }
+-    BN_hex2bn( &ng->N, n_hex );
+-    BN_hex2bn( &ng->g, g_hex );
++    if ( !BN_hex2bn( &ng->N, n_hex ) || !BN_hex2bn( &ng->g, g_hex ) )
++    {
++       delete_ng( ng );
++       return 0;
++    }
+ 
+     return ng;
+ }
+@@ -247,8 +254,11 @@ static void delete_ng( NGConstant * ng )
+    }
+ }
+ 
++/* GlassOS: a step that fails is remembered, and hash_final then fails, so that callers need to check only that. A NULL
++ * context (hash_create without memory) is such a failure too. */
+ typedef struct HashCTX_s {
+    EVP_MD_CTX *digest_ctx;
++   int failed;
+ } HashCTX_t;
+ 
+ 
+@@ -301,7 +311,6 @@ static void handle_error(const char* location) {
+     long error = ERR_get_error();
+     const char* error_str = ERR_error_string(error, NULL);
+     fprintf(stderr, "SRP error at %s: %s\n", location, error_str);
+-    exit(EXIT_FAILURE);
+ }
+ 
+ static void hash_destroy( HashCTX_t *ctx) {
+@@ -313,21 +322,33 @@ static void hash_destroy( HashCTX_t *ctx) {
+ 
+ static HashCTX_t *hash_create()
+ {
+-  HashCTX_t *ctx = (HashCTX_t *) malloc(sizeof(HashCTX_t));
+-  assert(ctx != NULL);
++  HashCTX_t *ctx = (HashCTX_t *) calloc(1, sizeof(HashCTX_t));
++  if (!ctx)
++    return 0;
+   ctx->digest_ctx = EVP_MD_CTX_new();
+-  assert(ctx->digest_ctx != NULL);
++  if (!ctx->digest_ctx) {
++    free(ctx);
++    return 0;
++  }
+   return ctx;
+ }
+ 		    
+-int hash_reset( HashCTX_t *ctx)
++static int hash_reset( HashCTX_t *ctx)
+ {
+-  return EVP_MD_CTX_reset( ctx->digest_ctx); 
++  if (!ctx)
++    return 0;
++  if (!EVP_MD_CTX_reset( ctx->digest_ctx)) {
++    ctx->failed = 1;
++    return 0;
++  }
++  return 1;
+ }
+ 
+ static int hash_init( SRP_HashAlgorithm alg, HashCTX_t *ctx)
+ {
+-  int ret;
++  int ret = 0;
++  if (!ctx)
++    return 0;
+   switch (alg)
+     {
+       case SRP_SHA1  :
+@@ -346,22 +367,29 @@ static int hash_init( SRP_HashAlgorithm alg, HashCTX_t *ctx)
+         ret = EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL);
+         break;
+       default:
+-        return -1;
++        break;
+     }
++    if (!ret)
++        ctx->failed = 1;
+     return ret;    
+ }
+ 
+ static int hash_update( SRP_HashAlgorithm alg, HashCTX_t *ctx, const void *data, size_t len )
+ {
++    if (!ctx)
++        return 0;
+     int ret = EVP_DigestUpdate(ctx->digest_ctx, data, len);
+     if (!ret) {  
+         handle_error(__func__);
++        ctx->failed = 1;
+     }
+     return ret;
+ }
+ 
+ static int hash_final( SRP_HashAlgorithm alg, HashCTX_t *ctx, unsigned char *md, unsigned int *md_len )
+ {
++    if (!ctx || ctx->failed)
++        return 0;
+     int ret = EVP_DigestFinal_ex(ctx->digest_ctx, md, md_len);
+     if (!ret) {
+         handle_error(__func__);
+@@ -408,9 +436,9 @@ static BIGNUM * H_nn_orig( SRP_HashAlgorithm alg, const BIGNUM * n1, const BIGNU
+        return 0;
+     BN_bn2bin(n1, bin);
+     BN_bn2bin(n2, bin + len_n1);
+-    hash( alg, bin, nbytes, buff );
++    int ok = hash( alg, bin, nbytes, buff ) != 0;
+     free(bin);
+-    return BN_bin2bn(buff, hash_length(alg), NULL);
++    return ok ? BN_bin2bn(buff, hash_length(alg), NULL) : 0;
+ }
+ 
+ static BIGNUM * H_nn_rfc5054( SRP_HashAlgorithm alg, const BIGNUM * N, const BIGNUM * n1, const BIGNUM * n2 )
+@@ -432,9 +460,9 @@ static BIGNUM * H_nn_rfc5054( SRP_HashAlgorithm alg, const BIGNUM * N, const BIG
+     memset(bin, 0, nbytes);
+     BN_bn2bin(n1, bin + (len_N - len_n1));
+     BN_bn2bin(n2, bin + (len_N + len_N - len_n2));
+-    hash( alg, bin, nbytes, buff );
++    int ok = hash( alg, bin, nbytes, buff ) != 0;
+     free(bin);
+-    return BN_bin2bn(buff, hash_length(alg), NULL);
++    return ok ? BN_bin2bn(buff, hash_length(alg), NULL) : 0;
+ }
+ 
+ static BIGNUM * H_ns( SRP_HashAlgorithm alg, const BIGNUM * n, const unsigned char * bytes, int len_bytes )
+@@ -447,9 +475,9 @@ static BIGNUM * H_ns( SRP_HashAlgorithm alg, const BIGNUM * n, const unsigned ch
+        return 0;
+     BN_bn2bin(n, bin);
+     memcpy( bin + len_n, bytes, len_bytes );
+-    hash( alg, bin, nbytes, buff );
++    int ok = hash( alg, bin, nbytes, buff ) != 0;
+     free(bin);
+-    return BN_bin2bn(buff, hash_length(alg), NULL);
++    return ok ? BN_bin2bn(buff, hash_length(alg), NULL) : 0;
+ }
+ 
+ static BIGNUM * calculate_x( SRP_HashAlgorithm alg, const BIGNUM * salt, const char * username, const unsigned char * password, int password_len )
+@@ -462,8 +490,10 @@ static BIGNUM * calculate_x( SRP_HashAlgorithm alg, const BIGNUM * salt, const c
+     hash_update( alg, ctx, username, strlen(username) );
+     hash_update( alg, ctx, ":", 1 );
+     hash_update( alg, ctx, password, password_len );
+-    hash_final( alg, ctx, ucp_hash, &ucp_hash_len );
++    int ok = hash_final( alg, ctx, ucp_hash, &ucp_hash_len );
+     hash_destroy ( ctx);
++    if (!ok)
++       return 0;
+ 
+     return H_ns( alg, salt, ucp_hash, hash_length(alg) );
+ }
+@@ -473,21 +503,27 @@ static void update_hash_n( SRP_HashAlgorithm alg, HashCTX_t *ctx, const BIGNUM *
+     unsigned long len = BN_num_bytes(n);
+     unsigned char * n_bytes = (unsigned char *) malloc( len );
+     if (!n_bytes)
++    {
++       if (ctx)
++          ctx->failed = 1;
+        return;
++    }
+     BN_bn2bin(n, n_bytes);
+     hash_update(alg, ctx, n_bytes, len);
+     free(n_bytes);
+ }
+ 
+-static void hash_num( SRP_HashAlgorithm alg, const BIGNUM * n, unsigned char * dest )
++/* GlassOS: this, hash_session_key, calculate_M and calculate_H_AMK return 0 on failure */
++static int hash_num( SRP_HashAlgorithm alg, const BIGNUM * n, unsigned char * dest )
+ {
+     int             nbytes = BN_num_bytes(n);
+     unsigned char * bin    = (unsigned char *) malloc( nbytes );
+     if(!bin)
+-       return;
++       return 0;
+     BN_bn2bin(n, bin);
+-    hash( alg, bin, nbytes, dest );
++    int ok = hash( alg, bin, nbytes, dest ) != 0;
+     free(bin);
++    return ok;
+ }
+ 
+ #ifdef APPLE_VARIANT
+@@ -501,31 +537,31 @@ static int hash_session_key( SRP_HashAlgorithm alg, const BIGNUM * n, unsigned c
+     int             nbytes = BN_num_bytes(n);
+     unsigned char * bin    = (unsigned char *) malloc( nbytes );
+     unsigned char fourbytes[4] = { 0 };  //Apple's modified SRP protocol
+-    unsigned int len1, len2;
++    unsigned int len1 = 0, len2 = 0;
+     if(!bin)
+-       return -1;
++       return 0;
+     BN_bn2bin(n, bin);
+     
+     ctx = hash_create();
+     hash_init(alg, ctx);
+     hash_update( alg, ctx, bin, nbytes);
+     hash_update( alg, ctx, fourbytes, sizeof(fourbytes));
+-    hash_final( alg, ctx, dest, &len1);
++    int ok = hash_final( alg, ctx, dest, &len1);
+     hash_reset( ctx);
+ 
+     fourbytes[3] = 1;
+     hash_init(alg, ctx);
+     hash_update( alg, ctx, bin, nbytes);
+     hash_update( alg, ctx, fourbytes, sizeof(fourbytes));
+-    hash_final( alg, ctx, dest + len1, &len2);
++    ok = hash_final( alg, ctx, dest + len1, &len2) && ok;
+     hash_destroy( ctx);
+ 
+     free(bin);
+-    return len1 + len2;
++    return ok;
+ }
+ #endif
+ 
+-static void calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char * dest, const char * I, const BIGNUM * s,
++static int calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char * dest, const char * I, const BIGNUM * s,
+                          const BIGNUM * A, const BIGNUM * B, const unsigned char * K )
+ {
+     unsigned char H_N[ SHA512_DIGEST_LENGTH ] = {0};
+@@ -537,9 +573,9 @@ static void calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char *
+     int           i = 0;
+     int           hash_len = hash_length(alg);
+ 
+-    hash_num( alg, ng->N, H_N );
+-    hash_num( alg, ng->g, H_g );
+-    hash(alg, (const unsigned char *)I, strlen(I), H_I);
++    if ( !hash_num( alg, ng->N, H_N ) || !hash_num( alg, ng->g, H_g ) ||
++         !hash(alg, (const unsigned char *)I, strlen(I), H_I) )
++       return 0;
+ 
+     for (i=0; i < hash_len; i++ )
+         H_xor[i] = H_N[i] ^ H_g[i];
+@@ -556,12 +592,12 @@ static void calculate_M( SRP_HashAlgorithm alg, NGConstant *ng, unsigned char *
+ #else
+     hash_update( alg, ctx, K, hash_len );
+ #endif
+-    hash_final( alg, ctx, dest, &dest_len );
++    int ok = hash_final( alg, ctx, dest, &dest_len );
+     hash_destroy ( ctx);
+-    
++    return ok;
+ }
+ 
+-static void calculate_H_AMK( SRP_HashAlgorithm alg, unsigned char *dest, const BIGNUM * A, const unsigned char * M, const unsigned char * K )
++static int calculate_H_AMK( SRP_HashAlgorithm alg, unsigned char *dest, const BIGNUM * A, const unsigned char * M, const unsigned char * K )
+ {
+     HashCTX_t *ctx;
+     unsigned int dest_len;
+@@ -575,8 +611,9 @@ static void calculate_H_AMK( SRP_HashAlgorithm alg, unsigned char *dest, const B
+ #else
+     hash_update( alg, ctx, K, hash_length(alg) );
+ #endif
+-    hash_final( alg, ctx, dest, &dest_len );
++    int ok = hash_final( alg, ctx, dest, &dest_len );
+     hash_destroy ( ctx);
++    return ok;
+ }
+ 
+ 
+@@ -711,7 +748,7 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
+   BIGNUM             *tmp1 = BN_new();
+   BIGNUM             *tmp2 = BN_new();
+   BIGNUM             *B    = BN_new();
+-  BIGNUM             *b    = BN_new();
++  BIGNUM             *b    = BN_bin2bn(bytes_b, len_b, NULL);
+   BIGNUM             *k    = 0;
+   BN_CTX             *ctx  = BN_CTX_new();
+   NGConstant         *ng   = new_ng( ng_type, n_hex, g_hex );
+@@ -722,8 +759,6 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
+   if( !v || !B || !b || !tmp1 || !tmp2 || !ctx || !ng )
+     goto cleanup_and_exit;
+ 
+-  b = BN_bin2bn(bytes_b, len_b, NULL);
+-  
+   if (rfc5054_compat)
+     k = H_nn_rfc5054(alg, ng->N, ng->N, ng->g);
+   else
+@@ -735,22 +770,25 @@ void srp_create_server_ephemeral_key( SRP_HashAlgorithm alg, SRP_NGType ng_type,
+   /* B = kv + g^b */
+   if (rfc5054_compat)
+     {
+-      BN_mod_mul(tmp1, k, v, ng->N, ctx);
+-      BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
+-      BN_mod_add(B, tmp1, tmp2, ng->N, ctx);
++      if (!BN_mod_mul(tmp1, k, v, ng->N, ctx) ||
++          !BN_mod_exp(tmp2, ng->g, b, ng->N, ctx) ||
++          !BN_mod_add(B, tmp1, tmp2, ng->N, ctx))
++        goto cleanup_and_exit;
+     }
+   else
+     {
+-      BN_mul(tmp1, k, v, ctx);
+-      BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
+-      BN_add(B, tmp1, tmp2);
++      if (!BN_mul(tmp1, k, v, ctx) ||
++          !BN_mod_exp(tmp2, ng->g, b, ng->N, ctx) ||
++          !BN_add(B, tmp1, tmp2))
++        goto cleanup_and_exit;
+     }
+ 
+-  *len_B   = BN_num_bytes(B);
+-  *bytes_B = (const unsigned char *)malloc( *len_B );
+-   BN_bn2bin( B, (unsigned char *) *bytes_B );  
++  *bytes_B = (const unsigned char *)malloc( BN_num_bytes(B) );
++  if (*bytes_B)
++    *len_B = BN_bn2bin( B, (unsigned char *) *bytes_B );
+ 
+  cleanup_and_exit:
++   delete_ng( ng );
+    BN_free(v);
+    if (k) BN_free(k);
+    BN_free(B);
+@@ -782,7 +820,11 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
+     BIGNUM             *u    = 0;
+     BIGNUM             *B    = BN_new();
+     BIGNUM             *S    = BN_new();
++#ifdef APPLE_VARIANT
++    BIGNUM             *b    = (len_b && bytes_b) ? BN_bin2bn(bytes_b, len_b, NULL) : BN_new();
++#else
+     BIGNUM             *b    = BN_new();
++#endif
+     BIGNUM             *k    = 0;
+     BIGNUM             *tmp1 = BN_new();
+     BIGNUM             *tmp2 = BN_new();
+@@ -790,6 +832,7 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
+     int                 ulen = strlen(username) + 1;
+     NGConstant         *ng   = new_ng( ng_type, n_hex, g_hex );
+     struct SRPVerifier *ver  = 0;
++    int                 ok   = 0;   /* GlassOS: whether every step worked; if not, everything is freed at the end */
+ 
+     *len_B   = 0;
+     *bytes_B = 0;
+@@ -797,7 +840,7 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
+     if( !s || !v || !A || !B || !S || !b || !tmp1 || !tmp2 || !ctx || !ng )
+        goto cleanup_and_exit;
+ 
+-    ver = (struct SRPVerifier *) malloc( sizeof(struct SRPVerifier) );
++    ver = (struct SRPVerifier *) calloc( 1, sizeof(struct SRPVerifier) );
+ 
+     if (!ver)
+        goto cleanup_and_exit;
+@@ -807,13 +850,10 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
+     ver->username = (char *) malloc( ulen );
+     ver->hash_alg = alg;
+     ver->ng       = ng;
++    ng            = 0;   /* srp_verifier_delete frees it with ver */
+ 
+     if (!ver->username)
+-    {
+-       free(ver);
+-       ver = 0;
+        goto cleanup_and_exit;
+-    }
+ 
+     memcpy( (char*)ver->username, username, ulen );
+ 
+@@ -821,91 +861,78 @@ struct SRPVerifier *  srp_verifier_new( SRP_HashAlgorithm alg, SRP_NGType ng_typ
+     ver->rfc5054 = rfc5054_compat;
+ 
+     /* SRP-6a safety check */
+-    BN_mod(tmp1, A, ng->N, ctx);
+-    if ( !BN_is_zero(tmp1) )
+-    {
+-#ifdef APPLE_VARIANT
+-       if ( !len_b || !bytes_b) {
+-#endif
+-       BN_rand(b, 256, -1, 0);
++    if ( !BN_mod(tmp1, A, ver->ng->N, ctx) || BN_is_zero(tmp1) )
++       goto cleanup_and_exit;
++
+ #ifdef APPLE_VARIANT
+-       } else {
+-           b = BN_bin2bn(bytes_b, len_b, NULL);
+-       }
++    if ( !len_b || !bytes_b)
+ #endif
+-
+-       if (rfc5054_compat)
+-          k = H_nn_rfc5054(alg, ng->N, ng->N, ng->g);
+-       else
+-          k = H_nn_orig(alg, ng->N, ng->g);
+-
+-       if(!k)
+-       {
+-          free(ver);
+-          ver = 0;
++       if ( !BN_rand(b, 256, -1, 0) )
+           goto cleanup_and_exit;
+-       }
+ 
+-       /* B = kv + g^b */
+-       if (rfc5054_compat)
+-       {
+-          BN_mod_mul(tmp1, k, v, ng->N, ctx);
+-          BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
+-          BN_mod_add(B, tmp1, tmp2, ng->N, ctx);
+-       }
+-       else
+-       {
+-          BN_mul(tmp1, k, v, ctx);
+-          BN_mod_exp(tmp2, ng->g, b, ng->N, ctx);
+-          BN_add(B, tmp1, tmp2);
+-       }
++    if (rfc5054_compat)
++       k = H_nn_rfc5054(alg, ver->ng->N, ver->ng->N, ver->ng->g);
++    else
++       k = H_nn_orig(alg, ver->ng->N, ver->ng->g);
+ 
+-       if (rfc5054_compat)
+-          u = H_nn_rfc5054(alg, ng->N, A, B);
+-       else
+-          u = H_nn_orig(alg, A, B);
++    if(!k)
++       goto cleanup_and_exit;
+ 
+-       if(!u)
+-       {
+-          free(ver);
+-          ver = 0;
++    /* B = kv + g^b */
++    if (rfc5054_compat)
++    {
++       if ( !BN_mod_mul(tmp1, k, v, ver->ng->N, ctx) ||
++            !BN_mod_exp(tmp2, ver->ng->g, b, ver->ng->N, ctx) ||
++            !BN_mod_add(B, tmp1, tmp2, ver->ng->N, ctx) )
+           goto cleanup_and_exit;
+-       }
++    }
++    else
++    {
++       if ( !BN_mul(tmp1, k, v, ctx) ||
++            !BN_mod_exp(tmp2, ver->ng->g, b, ver->ng->N, ctx) ||
++            !BN_add(B, tmp1, tmp2) )
++          goto cleanup_and_exit;
++    }
+ 
+-       /* S = (A *(v^u)) ^ b */
+-       BN_mod_exp(tmp1, v, u, ng->N, ctx);
+-       BN_mul(tmp2, A, tmp1, ctx);
+-       BN_mod_exp(S, tmp2, b, ng->N, ctx);
++    if (rfc5054_compat)
++       u = H_nn_rfc5054(alg, ver->ng->N, A, B);
++    else
++       u = H_nn_orig(alg, A, B);
++
++    if(!u)
++       goto cleanup_and_exit;
++
++    /* S = (A *(v^u)) ^ b */
++    if ( !BN_mod_exp(tmp1, v, u, ver->ng->N, ctx) ||
++         !BN_mul(tmp2, A, tmp1, ctx) ||
++         !BN_mod_exp(S, tmp2, b, ver->ng->N, ctx) )
++       goto cleanup_and_exit;
+ 
+ #ifdef APPLE_VARIANT
+-       hash_session_key(alg, S, ver->session_key);
++    if ( !hash_session_key(alg, S, ver->session_key) )
+ #else
+-       hash_num(alg, S, ver->session_key);
++    if ( !hash_num(alg, S, ver->session_key) )
+ #endif
+-       calculate_M( alg, ng, ver->M, username, s, A, B, ver->session_key );
+-       calculate_H_AMK( alg, ver->H_AMK, A, ver->M, ver->session_key );
+-
+-       *len_B   = BN_num_bytes(B);
+-       *bytes_B = (const unsigned char *)malloc( *len_B );
++       goto cleanup_and_exit;
++    if ( !calculate_M( alg, ver->ng, ver->M, username, s, A, B, ver->session_key ) ||
++         !calculate_H_AMK( alg, ver->H_AMK, A, ver->M, ver->session_key ) )
++       goto cleanup_and_exit;
+ 
+-       if( !((const unsigned char *)*bytes_B) )
+-       {
+-          free( (void*) ver->username );
+-          free( ver );
+-          ver = 0;
+-          *len_B = 0;
+-          goto cleanup_and_exit;
+-       }
++    ver->bytes_B = (const unsigned char *)malloc( BN_num_bytes(B) );
++    if ( !ver->bytes_B )
++       goto cleanup_and_exit;
+ 
+-       BN_bn2bin( B, (unsigned char *) *bytes_B );
++    *len_B   = BN_bn2bin( B, (unsigned char *) ver->bytes_B );
++    *bytes_B = ver->bytes_B;
++    ok = 1;
+ 
+-       ver->bytes_B = *bytes_B;
+-    } else {
+-       free(ver);
++ cleanup_and_exit:
++    if (!ok)
++    {
++       srp_verifier_delete( ver );
+        ver = 0;
+     }
+-
+- cleanup_and_exit:
++    delete_ng( ng );
+     BN_free(s);
+     BN_free(v);
+     BN_free(A);
+diff --git a/lib/utils.c b/lib/utils.c
+index ee7064a..f3f5cfb 100644
+--- a/lib/utils.c
++++ b/lib/utils.c
+@@ -13,6 +13,8 @@
+  *
+  *=================================================================
+  * modified by fduncanh 2021-2022
++ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
++ * for what changed and when.
+  */
+ 
+ #include <stdlib.h>
+@@ -142,9 +144,15 @@ utils_hwaddr_airplay(char *str, int strlen, const char *hwaddr, int hwaddrlen)
+ }
+ 
+ char *utils_parse_hex(const char *str, int str_len, int *data_len) {
+-    assert(str_len % 2 == 0);
++    /* GlassOS: this and the next three return NULL if memory runs out */
++    if (str_len < 0 || str_len % 2 != 0) {
++        return NULL;
++    }
+ 
+-    char *data = malloc(str_len / 2);
++    char *data = malloc(str_len / 2 + 1);
++    if (!data) {
++        return NULL;
++    }
+ 
+     for (int i = 0; i < (str_len / 2); i++) {
+         char c_1 = str[i * 2];
+@@ -179,7 +187,10 @@ char *utils_parse_hex(const char *str, int str_len, int *data_len) {
+ }
+ 
+ char *utils_hex_to_string(const unsigned char *hex, int hex_len) {
+-    char *hex_str = (char *) malloc(2*hex_len + 1);
++    char *hex_str = (char *) calloc(2*hex_len + 1, sizeof(char));
++    if (!hex_str) {
++        return NULL;
++    }
+     char* pos = hex_str;
+     for (int i = 0; i < hex_len; i++) {
+         snprintf(pos, 3, "%2.2x", *(hex + i));
+@@ -189,15 +200,17 @@ char *utils_hex_to_string(const unsigned char *hex, int hex_len) {
+ }
+ 
+ char *utils_data_to_string(const unsigned char *data, int datalen, int chars_per_line) {
+-    assert(datalen >= 0);
+-    assert(chars_per_line > 0);
+-    assert (datalen < (SIZE_MAX -1 ) /3 );
++    if (!data || datalen < 0 || datalen > INT_MAX / 4 - 2 || chars_per_line <= 0) {
++        return NULL;
++    }
+     int len = 3*datalen + 1;
+     if (datalen > chars_per_line) {
+         len += (datalen-1)/chars_per_line;
+     }
+     char *str = (char *) calloc(len + 1, sizeof(char));
+-    assert(str);
++    if (!str) {
++        return NULL;
++    }
+     char *p = str;
+     int n = len + 1;
+     for (int i = 0; i < datalen; i++) {
+@@ -211,16 +224,17 @@ char *utils_data_to_string(const unsigned char *data, int datalen, int chars_per
+         p += 3;
+     }
+     snprintf(p, n, "\n");
+-    n--;
+-    p++;
+-    assert(p == &(str[len]));
+-    assert(len == (int) strlen(str));
+     return str;
+ }
+ 
+ char *utils_data_to_text(const char *data, int datalen) {
+-    char *ptr = (char *) calloc(datalen + 1, sizeof(char));
+-    assert(ptr);
++    if (!data || datalen < 0) {
++        return NULL;
++    }
++    char *ptr = (char *) calloc((size_t) datalen + 1, sizeof(char));
++    if (!ptr) {
++        return NULL;
++    }
+     strncpy(ptr, data, datalen);
+     char *p = ptr;
+     while (p) {
+@@ -255,8 +269,9 @@ int utils_ipaddress_to_string(int addresslen, const unsigned char *address, unsi
+     unsigned char ipv6_link_local_prefix[] = { 0xfe, 0x80, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0 };
+     assert(sizeof_string > 0);
+     assert(string);
+-    if (addresslen != 4 && addresslen != 16) { //invalid address length   (only ipv4 and ipv6 allowed)
+-        string[0] = '\0';
++    string[0] = '\0';
++    if (!address || (addresslen != 4 && addresslen != 16)) { //invalid address length   (only ipv4 and ipv6 allowed)
++        return 0;
+     }
+     if (addresslen == 4) {          /* IPV4 */
+         ret = snprintf(string, sizeof_string, "%d.%d.%d.%d", address[0], address[1], address[2], address[3]);
+@@ -280,59 +295,46 @@ char *utils_strip_data_from_plist_xml(char *plist_xml) {
+     /* returns NULL   if no data needs to be stripped out.
+      * returns pointer to newly-allocated stripped text char *xml 
+      * WHICH (like plist_xml) MUST BE FREED AFTER USE*/
+-    assert(plist_xml);
+-    int len = (int) strlen(plist_xml);
+-    char *last =  plist_xml + len * sizeof(char); // position of null termination of plist_xml
+-    char *xml = NULL;
+-    char line[81] = { '\0' };
+-    char *begin = strstr(plist_xml, "<data>");
+-    if (!begin) {
+-        /* there are no data lines, nothing to do */
++    /* GlassOS: also NULL for no text at all (a request whose plist cannot be read) and when memory runs out. The
++     * result is never longer than plist_xml: lines are only replaced by a shorter one. */
++    if (!plist_xml || !strstr(plist_xml, "<data>")) {
+         return NULL;
+-    } else {
+-        xml = (char *) calloc((len + 1), sizeof(char));
+-        if (!xml) {
+-          printf("memory allocation failed (xml)\n");
+-          exit(1);
+-        }
+     }
+-    char *ptr1 = plist_xml;
+-    char *ptr2 = xml;
+-    do {
+-        char *eol = strchr(begin,'\n');
+-        int nchars = eol + 1 - ptr1;
+-        memcpy(ptr2, ptr1, nchars);
+-        ptr2 += nchars;
+-        ptr1 += nchars;
+-        char *end = strstr(ptr1, "</data>");
+-        assert(end);
++    char *xml = (char *) calloc(strlen(plist_xml) + 1, sizeof(char));
++    if (!xml) {
++        return NULL;
++    }
++    const char *src = plist_xml;
++    char *dst = xml;
++    const char *begin;
++    while ((begin = strstr(src, "<data>")) != NULL) {
++        const char *first = strchr(begin, '\n');   // the data starts on the next line
++        const char *end = first ? strstr(first, "</data>") : NULL;
++        if (!end) {
++            break;
++        }
++        const char *last = ++first;                 // the line with "</data>"
+         int count = 0;
+-        char *eol_data = NULL;
+-        do {
+-            eol_data = eol;
+-            eol = strchr(eol + 1, '\n');
+-            count++;
+-        } while (eol < end);
+-        count--;   // last '\n' counted ends the first non-data line (contains "</data>")
+-        if (count > 1) {
+-             snprintf(line, sizeof(line), "        (%d lines data omitted, 64 chars/line)\n", count);
+-             nchars = strlen(line);
+-             memcpy(ptr2, line, nchars);
+-             ptr2 += nchars;
+-             ptr1 = eol_data + 1;
++        for (const char *p = first; p < end; p++) {
++            if (*p == '\n') {
++                last = p + 1;
++                count++;
++            }
++        }
++        memcpy(dst, src, first - src);
++        dst += first - src;
++        char line[81] = { '\0' };
++        int nchars = snprintf(line, sizeof(line), "        (%d lines data omitted, 64 chars/line)\n", count);
++        if (count > 1 && nchars < last - first) {
++            memcpy(dst, line, nchars);
++            dst += nchars;
+         } else {
+-             nchars = eol_data + 1 - ptr1;
+-             memcpy(ptr2, ptr1, nchars);
+-             ptr2 += nchars;
+-             ptr1 += nchars; 
+-	}
+-	begin = strstr(ptr1, "<data>");
+-	if (begin == NULL) {
+-            nchars = (int) (last + 1 - ptr1);
+-            memcpy(ptr2, ptr1, nchars);   //includes the  null terminator
+-            break;
++            memcpy(dst, first, last - first);
++            dst += last - first;
+         }
+-    } while (ptr1 <= last);
++        src = last;
++    }
++    strcpy(dst, src);
+     return xml;
+ }
+ 
+@@ -351,7 +353,9 @@ const char *gmt_time_string() {
+ int parse_int(const char * str) {
+     /* verify that a string represents a non-negative int, and return it, or return -1 */
+     char *end_ptr;
+-    assert(str);
++    if (!str) {
++        return -1;
++    }
+     long val = strtol(str, &end_ptr, 10);
+     if ((val == 0 && end_ptr == str) || *end_ptr != '\0') {
+         return -1;

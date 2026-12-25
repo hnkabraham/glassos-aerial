@@ -13,6 +13,8 @@
  *
  *================================================================
  * modified by fduncanh 2022
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include "mirror_buffer.h"
@@ -53,6 +55,12 @@ mirror_buffer_init_aes(mirror_buffer_t *mirror_buffer, const uint64_t *streamCon
     snprintf((char*) aesiv_video, sizeof(aesiv_video), "AirPlayStreamIV%" PRIu64, *streamConnectionID);
 
     sha_ctx_t *ctx = sha_init();
+    if (!ctx) {
+        /* GlassOS: no memory; without a cipher every frame comes out undecryptable, see below */
+        aes_ctr_destroy(mirror_buffer->aes_ctx);
+        mirror_buffer->aes_ctx = NULL;
+        return;
+    }
     sha_update(ctx, aeskey_video, strlen((char*) aeskey_video));
     sha_update(ctx, mirror_buffer->aeskey_audio, RAOP_AESKEY_LEN);
     sha_final(ctx, aeskey_video, NULL);
@@ -92,6 +100,18 @@ mirror_buffer_init(logger_t *logger, const unsigned char *aeskey)
 }
 
 void mirror_buffer_decrypt(mirror_buffer_t *mirror_buffer, unsigned char* input, unsigned char* output, int inputLen) {
+    if (!mirror_buffer->aes_ctx) {
+        memset(output, 0xff, inputLen);
+        return;
+    }
+    if (inputLen < mirror_buffer->nextDecryptCount) {
+        /* GlassOS: a packet that ends within the block the last one began uses only its part of the keystream */
+        for (int i = 0; i < inputLen; i++) {
+            output[i] = (input[i] ^ mirror_buffer->og[(16 - mirror_buffer->nextDecryptCount) + i]);
+        }
+        mirror_buffer->nextDecryptCount -= inputLen;
+        return;
+    }
     // Start decrypting
     if (mirror_buffer->nextDecryptCount > 0) {//mirror_buffer->nextDecryptCount = 10
         for (int i = 0; i < mirror_buffer->nextDecryptCount; i++) {
