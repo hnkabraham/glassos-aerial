@@ -48,6 +48,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install OpenSSL headers and CMake
-        run: sudo apt-get update -q && sudo apt-get install -yq cmake libssl-dev
+        # GitHub's image usually has both, and its package mirrors can take minutes.
+        run: |
+          command -v cmake && dpkg -s libssl-dev > /dev/null 2>&1 ||
+            { sudo apt-get update -q && sudo apt-get install -yq cmake libssl-dev; }
       - name: Send the screen-mirroring library normal and hostile input
         run: tools/airplay/hosttest/run.sh

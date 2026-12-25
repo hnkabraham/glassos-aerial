@@ -22,9 +22,10 @@
 #include "logger.h"
 #include "http_request.h"
 #include "http_response.h"
+#include "compat.h"
 
 /* GlassOS: a client that is gone must not end the app with a SIGPIPE; systems without this flag have SO_NOSIGPIPE,
- * see httpd.c */
+ * see httpd.c. The system's own definition, from compat.h, has to come first. */
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
