@@ -555,6 +555,14 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
         focusStart()
     }
 
+    /** Sliding out: no longer open, but still shown and holding the focus. */
+    val isClosing: Boolean get() = !isOpen && visibility == View.VISIBLE
+    /** What [close] was asked to do once the panel is out. */
+    private var afterClose: (() -> Unit)? = null
+
+    /** Home was pressed while the panel slides out: what was to follow it (All apps, the TV's settings) does not. */
+    fun dropAfterClose() { afterClose = null }
+
     fun close(instant: Boolean = false, after: (() -> Unit)? = null) {
         if (!isOpen) return
         isOpen = false
@@ -565,6 +573,7 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
             after?.invoke()
             return
         }
+        afterClose = after
         val off = (panelW + margin).toFloat()
         scrim.animate().alpha(0f).setDuration(200).start()
         panel.animate().translationX(off).setDuration(220)
@@ -573,7 +582,9 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
             .withEndAction {
                 visibility = View.GONE
                 act.onSettingsClosed()
-                after?.invoke()
+                val then = afterClose
+                afterClose = null
+                then?.invoke()
             }.start()
     }
 }

@@ -85,6 +85,9 @@ class LockSession {
 
     @Synchronized fun end() { pkg = null }
 
+    /** The wall clock reads [now]: an unlock later than that is from before it went back, and what opens next ends it. */
+    @Synchronized fun clockAt(now: Long) { if (at > now) at = now }
+
     /** [pkg] came to the front at [time]. True when it is locked and needs the code. */
     @Synchronized fun front(pkg: String, time: Long, locked: Set<String>): Boolean {
         if (pkg == this.pkg) return false

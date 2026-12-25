@@ -38,17 +38,22 @@ object AppArt {
 
 /**
  * A folder's tile: up to six of its apps in a small grid on dark glass, at banner size, so the grid draws it like
- * any other banner tile. Rendered once per folder and contents and cached (both home screens share it).
+ * any other banner tile. Rendered once per folder and contents; only its latest tile is kept (both home screens share it).
  */
 object FolderArt {
     private const val W = 400
     private const val H = 225
-    private val cache = LinkedHashMap<String, Bitmap>()
+    private val cache = LatestMap<Bitmap>()
+
+    /** Lets go of the tiles of folders that are gone. */
+    fun keep(ids: Set<String>) = cache.keep(ids)
 
     fun render(id: String, members: List<AppEntry>): Bitmap {
         val shown = members.take(6)
-        val key = id + "|" + shown.joinToString(",") { it.pkg + ":" + System.identityHashCode(it.art) }
-        cache[key]?.let { return it }
+        return cache.get(id, shown.joinToString(",") { it.pkg + ":" + System.identityHashCode(it.art) }) { draw(shown) }
+    }
+
+    private fun draw(shown: List<AppEntry>): Bitmap {
         val b = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
         val c = Canvas(b)
         val base = shown.firstOrNull()?.color ?: 0xFF2A3350.toInt()
@@ -92,8 +97,6 @@ object FolderArt {
             c.restore()
         }
         b.setHasAlpha(false)
-        if (cache.size >= 60) cache.remove(cache.keys.first())
-        cache[key] = b
         return b
     }
 }
@@ -430,7 +433,7 @@ class SceneBrowser(private val home: HomeScreen) : FrameLayout(home.ctx) {
         val note = when {
             !aerialOn -> "The Top Shelf shows ${HeroRepo.sourceLabel(home.prefs.topShelf)}. Choose a scene or Use aerial videos to play these."
             reason == SceneFilter.Reason.ALL_HIDDEN -> "Every scene is hidden, so a still background shows. Choose one and press Menu to show it again."
-            reason == SceneFilter.Reason.ALL_FAILED -> "None of these clips could be played on this TV. The poster or background shows instead."
+            reason == SceneFilter.Reason.ALL_FAILED -> "None of these clips can play right now. GlassOS keeps trying; choose one to try it at once."
             reason == SceneFilter.Reason.COLLECTION_EMPTY -> "This collection has no playable scenes, so your other visible scenes play."
             reason == SceneFilter.Reason.FAVORITES_EMPTY -> "No favourite can play, so every scene plays."
             else -> null

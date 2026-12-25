@@ -139,6 +139,22 @@ class ScenePlaylistTest {
         assertEquals(rest.first(), p.next())
     }
 
+    /** A clip standing in for the only favourite, which failed and may play again: Previous leaves it playing. */
+    @Test fun previousFromAClipThatStandsInChangesNothing() {
+        val p = shuffled(4)
+        p.setEligible(listOf(clips[0]))
+        assertEquals(clips[0], p.next())
+        // It fails: every other clip may play, and one does.
+        p.setEligible(clips - clips[0])
+        val standIn = p.next()!!
+        // The home comes back to the front and filters again, then the wait ends while the other one plays on.
+        p.setEligible(clips - clips[0])
+        assertFalse(p.setEligible(listOf(clips[0])))
+        assertNull(p.previous())
+        assertEquals(standIn, p.current)
+        assertEquals(clips[0], p.next())
+    }
+
     @Test fun previousInShuffleReturnsAndNextComesBack() {
         val p = shuffled(9)
         val a = p.next()!!

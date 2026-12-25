@@ -76,11 +76,14 @@ class MainActivity : Activity(), HomeHost {
     }
 
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
-    private val prepareOverlay = Runnable { HomeOverlay.prepare(this) }
+    private val prepareOverlay = Runnable {
+        MemoryTrim.trim(hidden = HomeOverlay.screen == null)
+        HomeOverlay.prepare(this)
+    }
 
     override fun onStop() {
         super.onStop()
-        // Another app is in front: get the Home overlay ready once that app has settled.
+        // Another app is in front: once it has settled, give back memory and get the Home overlay ready.
         main.removeCallbacks(prepareOverlay)
         main.postDelayed(prepareOverlay, 2000)
     }

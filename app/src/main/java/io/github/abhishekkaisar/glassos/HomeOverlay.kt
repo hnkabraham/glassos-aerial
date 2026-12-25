@@ -182,6 +182,8 @@ object HomeOverlay {
         launching = false
         try { wm?.removeViewImmediate(s.root) } catch (e: Throwable) { }
         s.release()
+        // MainActivity gave its memory back when it stopped, before this overlay was shown.
+        if (!HomeShare.mainResumed) MemoryTrim.trim(hidden = true)
         wm = null
         appCtx = null
     }

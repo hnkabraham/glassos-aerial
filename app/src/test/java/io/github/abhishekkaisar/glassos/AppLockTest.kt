@@ -126,6 +126,25 @@ class AppLockTest {
         assertFalse(s.front(yt, 1100L, setOf(yt)))
     }
 
+    @Test fun anotherAppLocksItAgainAfterTheClockWentBack() {
+        val s = LockSession()
+        s.unlock(yt, 3_600_000L)
+        // The clock steps back an hour less a second: events are now older than the unlock.
+        s.clockAt(1000L)
+        assertFalse("the app in front stays open", s.front(yt, 1050L, setOf(yt)))
+        assertFalse(s.front(netflix, 1100L, setOf(yt)))
+        assertNull(s.pkg)
+        assertTrue(s.front(yt, 1200L, setOf(yt)))
+    }
+
+    @Test fun aClockThatRunsOnDoesNotMoveTheUnlock() {
+        val s = LockSession()
+        s.unlock(yt, 1000L)
+        s.clockAt(5000L)
+        assertFalse(s.front("com.wolf.tn", 900L, setOf(yt)))
+        assertEquals(yt, s.pkg)
+    }
+
     @Test fun endLocksAgain() {
         val s = LockSession()
         s.unlock(yt, 1000L)

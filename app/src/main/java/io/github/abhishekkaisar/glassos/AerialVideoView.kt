@@ -7,6 +7,7 @@ import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
 import android.os.Environment
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.TextureView
@@ -53,13 +54,14 @@ object AerialStore {
 
 /**
  * The play state both home screens share (MainActivity's and the overlay's; only one of them plays at a time): the
- * play order, the clip and where it was paused, and clips that failed to decode. Kept in the "aerial" preferences,
- * so the clip and playhead survive leaving Home and restarting the app.
+ * play order, the clip and where it was paused, and clips that failed to decode. All but the last are kept in the
+ * "aerial" preferences, so the clip and playhead survive leaving Home and restarting the app.
  */
 object SceneSession {
     val playlist = ScenePlaylist()
     var position = 0
-    val failed = HashSet<String>()
+    /** Clips that failed to play: skipped for a minute, longer each time it happens again, then tried again. */
+    val failed = FailedTries(60_000, 600_000) { SystemClock.elapsedRealtime() }
     var library: List<String> = emptyList()
     var revisions: Map<String, String> = emptyMap()
     /** The last clip whose name was shown, so returning to Home does not show it again. */
@@ -134,7 +136,7 @@ object SceneSession {
 class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextureListener {
     /** The clip to show changed (or is shown again after returning to Home). */
     var onClipChanged: ((AerialClip) -> Unit)? = null
-    /** Nothing can play any more (every eligible clip failed to decode). */
+    /** Nothing can play for now (every eligible clip failed to decode); [onClipChanged] follows when one may again. */
     var onUnavailable: (() -> Unit)? = null
     /** Another view claimed or let go of the decoder (the screensaver). */
     var onOwnerChanged: (() -> Unit)? = null
@@ -145,8 +147,12 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
     var reason = SceneFilter.Reason.EMPTY_LIBRARY
         private set
     private var running = false
+    /** The aerial scenery is the Top Shelf's source; [enabled] while, besides, one of its clips may play. */
+    private var wanted = false
     private var enabled = false
     private var released = false
+    /** The failed clips the last filter left out. */
+    private var skipped: Set<String> = emptySet()
     private var player: MediaPlayer? = null
     private var prepared = false
     private var surface: Surface? = null
@@ -161,6 +167,7 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
     private val main = Handler(Looper.getMainLooper())
     private val playlist get() = SceneSession.playlist
     private val advance = Runnable { if (canPlay()) open() }
+    private val retry = Runnable { if (wanted && inFront()) refilter(announce = !enabled, finish = true) }
     private val progress = PlaybackProgress()
     private val prepareTimeout = Runnable { current()?.let { if (player != null && canPlay()) fail(it, "first frame timeout") } }
     private val watchdog = object : Runnable {
@@ -225,38 +232,54 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
     fun setPlaylist(list: List<AerialClip>, on: Boolean, choice: SceneChoice) {
         SceneSession.load(context)
         this.choice = choice
+        wanted = on
         // Another Top Shelf source: stop, but leave the shared play order and position as they are.
         if (!on) { enabled = false; visibility = View.GONE; sync(); return }
         val newIds = list.map { it.id }
         val revisions = list.associate { it.id to "${it.video.path}:${it.revision}" }
         val changed = revisions.filter { (id, revision) -> SceneSession.revisions[id] != revision }.keys
         if (playlist.current in changed && playlist.current in SceneSession.revisions) { closePlayer(save = false); SceneSession.position = 0 }
-        SceneSession.failed.removeAll(changed + (SceneSession.revisions.keys - revisions.keys))
+        SceneSession.failed.forget(changed + (SceneSession.revisions.keys - revisions.keys))
         SceneSession.revisions = revisions
         SceneSession.library = newIds
         // Metadata can change without filenames changing.
         clips = list.associateBy { it.id }
         ids = newIds
-        val wasEnabled = enabled
-        enabled = true
-        refilter(announce = !wasEnabled)
+        refilter(announce = !enabled)
     }
 
-    /** Re-applies the filters; switches clip only when the playing one may no longer play. */
-    private fun refilter(announce: Boolean) {
+    /**
+     * Re-applies the filters; switches clip only when the playing one may no longer play. With [finish] (only a failed
+     * clip's wait has ended) even that one plays on to its end: it stood in for the clips that may play again.
+     */
+    private fun refilter(announce: Boolean, finish: Boolean = false) {
         playlist.setLibrary(ids)
         playlist.setShuffle(choice.shuffle)
-        val r = SceneFilter.eligible(ids, choice.favorites, choice.hidden, choice.favoritesOnly, SceneSession.failed)
+        skipped = SceneSession.failed.waiting()
+        val r = SceneFilter.eligible(ids, choice.favorites, choice.hidden, choice.favoritesOnly, skipped)
         val selected = r.eligible.filter { SceneCollections.contains(choice.collection, clips[it]?.name?.collections ?: emptySet()) }
         val eligible = if (selected.isEmpty()) r.eligible else selected
         reason = if (r.eligible.isNotEmpty() && selected.isEmpty()) SceneFilter.Reason.COLLECTION_EMPTY else r.reason
-        val ok = playlist.setEligible(eligible)
-        if (eligible.isEmpty()) enabled = false
+        val ok = playlist.setEligible(eligible) || (finish && player != null)
+        enabled = eligible.isNotEmpty()
         visibility = if (enabled) View.VISIBLE else View.GONE
         if (!enabled) { sync(); return }
-        if (!ok || clips[playlist.current] == null) { changeTo { playlist.next() }; return }
+        if (!ok || clips[playlist.current] == null) { changeTo { playlist.next() }; awaitFailed(); return }
         if (announce) current()?.let { onClipChanged?.invoke(it) }
         sync()
+    }
+
+    /**
+     * Filters again when a failed clip's wait ends, so it rejoins the play order, or the scenery comes back if none could
+     * play. Only while this view may play: no timer runs behind an app, a panel or the screensaver, and a wait that
+     * ended meanwhile (or a clip that failed in the other view) is seen when it is back in front ([sync]).
+     */
+    private fun awaitFailed() {
+        main.removeCallbacks(retry)
+        if (!wanted || !inFront()) return
+        if (SceneSession.failed.waiting() != skipped) { main.post(retry); return }
+        // At least a second: waits that end together are taken together.
+        SceneSession.failed.nextMs()?.let { main.postDelayed(retry, it.coerceAtLeast(1000)) }
     }
 
     fun setRunning(on: Boolean) {
@@ -271,9 +294,14 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
         return true
     }
 
-    /** Plays [id] now (chosen in the scene browser). */
+    /** Plays [id] now (chosen in the scene browser), also when it failed and its wait has not ended. */
     fun play(id: String): Boolean {
-        if (!enabled || clips[id] == null) return false
+        if (!wanted || clips[id] == null) return false
+        if (!enabled || SceneSession.failed.isWaiting(id)) {
+            SceneSession.failed.forget(listOf(id))
+            refilter(announce = false, finish = true)
+        }
+        if (!enabled) return false
         if (playlist.current == id) return true
         changeTo { playlist.select(id); id }
         return true
@@ -281,13 +309,13 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
 
     /**
      * Moves to the clip [pick] chooses. The choice is made before anything is released: when there is nothing to move
-     * to (Previous at the start of a shuffled session) while the current clip may still play, the player, clip and
-     * playhead are left exactly as they are.
+     * to (Previous at the start of a shuffled session) while the current clip may still play or is playing (standing in
+     * for failed ones, see [refilter]), the player, clip and playhead are left exactly as they are.
      */
     private fun changeTo(pick: () -> String?) {
         val before = playlist.current
         val id = pick()
-        if (id == null && before != null && before == playlist.current && playlist.isEligible(before)) return
+        if (id == null && before != null && before == playlist.current && (player != null || playlist.isEligible(before))) return
         main.removeCallbacks(advance)
         // The released player belongs to the previous clip: its playhead is not kept under the new clip's name.
         closePlayer(save = false)
@@ -298,9 +326,12 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
         main.post(advance)
     }
 
-    private fun canPlay() = !released && enabled && running && isAttachedToWindow && isAvailable &&
-        windowVisibility == View.VISIBLE && hasWindowFocus() && (SceneSession.owner == null || SceneSession.owner === this) &&
-        playlist.current?.let { it !in SceneSession.failed } == true
+    /** This view is the one that may play, once a clip and its surface are ready. */
+    private fun inFront() = !released && running && isAttachedToWindow && windowVisibility == View.VISIBLE &&
+        hasWindowFocus() && (SceneSession.owner == null || SceneSession.owner === this)
+
+    private fun canPlay() = enabled && isAvailable && inFront() &&
+        playlist.current?.let { !SceneSession.failed.isWaiting(it) } == true
 
     /** Another view claimed or let go of the decoder ([SceneSession.claim]): close or open the player to match. */
     fun ownerChanged() {
@@ -315,6 +346,7 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
             main.removeCallbacks(advance)
             closePlayer()
         }
+        awaitFailed()
     }
 
     private fun open() {
@@ -348,6 +380,8 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
             p.setOnInfoListener { mp, what, _ ->
                 if (mp === player && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START && canPlay()) {
                     main.removeCallbacks(prepareTimeout)
+                    SceneSession.failed.worked(clip.id)
+                    awaitFailed()
                     animate().alpha(1f).setDuration(Effects.fade(450)).start()
                     showing = surface
                     onPlayingChanged?.invoke(true)
@@ -370,7 +404,9 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
     private fun fail(clip: AerialClip, reason: String) {
         Log.w(TAG, "skipping ${clip.id}: $reason")
         SceneSession.failed.add(clip.id)
-        closePlayer()
+        // The next try starts the clip over: at the same place it could fail the same way.
+        closePlayer(save = false)
+        SceneSession.position = 0
         alpha = 0f
         refilter(announce = false)
         if (!enabled) onUnavailable?.invoke()
@@ -440,6 +476,7 @@ class AerialVideoView(ctx: Context) : TextureView(ctx), TextureView.SurfaceTextu
 
     override fun onDetachedFromWindow() {
         main.removeCallbacks(advance)
+        main.removeCallbacks(retry)
         closePlayer()
         SceneSession.yield(this)
         super.onDetachedFromWindow()

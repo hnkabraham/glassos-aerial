@@ -33,6 +33,8 @@ class HomeWatcher : Service() {
     private lateinit var usm: UsageStatsManager
     private lateinit var prefs: Prefs
     private var lastTs = 0L
+    /** The wait before this poll. */
+    private var pollMs = POLL_MS
     private var lastRedirect = 0L
     private var createdAt = 0L
     private var waitBootAnim = false
@@ -46,7 +48,8 @@ class HomeWatcher : Service() {
         override fun run() {
             try { check() } catch (e: Throwable) { }
             // Fast while the screen is on, slow while it is off.
-            handler.postDelayed(this, if (power.isInteractive) POLL_MS else IDLE_POLL_MS)
+            pollMs = if (power.isInteractive) POLL_MS else IDLE_POLL_MS
+            handler.postDelayed(this, pollMs)
         }
     }
 
@@ -91,8 +94,11 @@ class HomeWatcher : Service() {
 
     private fun check() {
         val now = System.currentTimeMillis()
+        lastTs = UsagePoll.newAfter(lastTs, now, pollMs)
+        // Later than now only when the clock went back: Glass in front would not end the visit until it caught up.
+        if (choseAmazonAt > now) choseAmazonAt = now
         // A short window: back 300 ms so an event written just after the previous poll is not missed; seen ones are skipped.
-        val ev = usm.queryEvents(lastTs - 300, now + 1000)
+        val ev = usm.queryEvents(lastTs - 300, now + UsagePoll.AHEAD_MS)
         val e = UsageEvents.Event()
         var amazonHome = false
         var homeIsSettings = false

@@ -513,6 +513,9 @@ class ControlCenter(private val home: HomeScreen) : FrameLayout(home.ctx) {
             .start()
     }
 
+    /** Shrinking away: no longer open, but still shown and holding the focus. */
+    val isClosing: Boolean get() = !isOpen && visibility == View.VISIBLE
+
     fun close(instant: Boolean = false, after: (() -> Unit)? = null) {
         if (!isOpen) return
         isOpen = false
