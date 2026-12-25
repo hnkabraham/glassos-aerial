@@ -14,10 +14,18 @@
 #include <android/log.h>
 #include "android_raop_callbacks.h"
 #include "audio_engine.h"
+#include "utf8_text.h"
 
 #define TAG "AirPlayNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+/* GlassOS: the most a sender may hand to Kotlin in one piece; more is dropped. A real frame is at most a few MB, a
+   cover a few hundred kB, a track's metadata a few hundred bytes. */
+#define MAX_VIDEO_BYTES (16 * 1024 * 1024)
+#define MAX_COVERART_BYTES (8 * 1024 * 1024)
+#define MAX_METADATA_BYTES (1024 * 1024)
+#define MAX_TEXT_BYTES 8192
 
 /* GlassOS: RAOP's pthreads are attached on their first callback and used to stay attached when they exited, which
    leaks their ART Thread objects and can abort the runtime. A pthread key destructor now detaches each thread
@@ -42,6 +50,15 @@ static void _make_detach_key(void) {
     }
 }
 
+/* GlassOS: called after every call into Kotlin and every failed allocation. RAOP's threads have no Java caller that
+   would handle an exception, and the next JNI call with one pending aborts the process. True if there was one. */
+static bool _clear_exception(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return false;
+    (*env)->ExceptionDescribe(env);
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
 static JNIEnv *_get_env(android_callback_ctx_t *ctx) {
     JNIEnv *env = NULL;
     int status = (*ctx->jvm)->GetEnv(ctx->jvm, (void **)&env, JNI_VERSION_1_6);
@@ -55,11 +72,43 @@ static JNIEnv *_get_env(android_callback_ctx_t *ctx) {
     }
     /* Clear any pending exception from a previous callback on this thread,
        otherwise JNI calls like NewByteArray will fatally abort. */
-    if (env && (*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionDescribe(env);
-        (*env)->ExceptionClear(env);
-    }
+    if (env) _clear_exception(env);
     return env;
+}
+
+/* GlassOS: len bytes from a sender as a Java array, or NULL (nothing pending) when that is not between 1 and max or
+   there is no memory for it. */
+static jbyteArray _new_bytes(JNIEnv *env, const void *data, int len, int max, const char *what) {
+    if (!data || len <= 0) return NULL;
+    if (len > max) {
+        LOGE("%s of %d bytes dropped", what, len);
+        return NULL;
+    }
+    jbyteArray arr = (*env)->NewByteArray(env, len);
+    if (!arr) {
+        LOGE("no memory for %s of %d bytes", what, len);
+        _clear_exception(env);
+        return NULL;
+    }
+    (*env)->SetByteArrayRegion(env, arr, 0, len, (const jbyte *)data);
+    return arr;
+}
+
+/* GlassOS: text from a sender (any bytes; NULL is "") as a Java string, or NULL (nothing pending) when it is longer
+   than MAX_TEXT_BYTES or there is no memory for it. */
+static jstring _new_text(JNIEnv *env, const char *text) {
+    if (!text) text = "";
+    const size_t len = strnlen(text, MAX_TEXT_BYTES + 1);
+    if (len > MAX_TEXT_BYTES) {
+        LOGE("text of more than %d bytes dropped", MAX_TEXT_BYTES);
+        return NULL;
+    }
+    jchar *units = malloc((len + 1) * sizeof(jchar));
+    if (!units) return NULL;
+    jstring str = (*env)->NewString(env, units, (jsize)utf8_to_utf16(text, len, units));
+    free(units);
+    if (!str) _clear_exception(env);
+    return str;
 }
 
 void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject callback_obj) {
@@ -151,10 +200,11 @@ static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data
         return;
     }
 
-    jbyteArray arr = (*env)->NewByteArray(env, data->data_len);
-    (*env)->SetByteArrayRegion(env, arr, 0, data->data_len, (jbyte *)data->data);
+    jbyteArray arr = _new_bytes(env, data->data, data->data_len, MAX_VIDEO_BYTES, "video packet");
+    if (!arr) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_data,
                            arr, (jlong)data->ntp_time_local, (jboolean)data->is_h265);
+    _clear_exception(env);
     (*env)->DeleteLocalRef(env, arr);
 }
 
@@ -172,6 +222,7 @@ static void _conn_init(void *cls) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_conn_init);
+    _clear_exception(env);
 }
 
 static void _conn_destroy(void *cls) {
@@ -179,6 +230,7 @@ static void _conn_destroy(void *cls) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_conn_destroy);
+    _clear_exception(env);
 }
 
 static void _conn_reset(void *cls, int reason) {
@@ -186,6 +238,7 @@ static void _conn_reset(void *cls, int reason) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_conn_reset, (jint)reason);
+    _clear_exception(env);
 }
 
 static void _audio_set_volume(void *cls, float volume) {
@@ -193,6 +246,7 @@ static void _audio_set_volume(void *cls, float volume) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_client_volume, (jfloat)volume);
+    _clear_exception(env);
 }
 
 static void _audio_get_format(void *cls, unsigned char *ct, unsigned short *spf,
@@ -202,6 +256,7 @@ static void _audio_get_format(void *cls, unsigned char *ct, unsigned short *spf,
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_audio_format,
                            (jint)*ct, (jint)*spf, (jboolean)*usingScreen);
+    _clear_exception(env);
 }
 
 static void _video_report_size(void *cls, float *w_src, float *h_src, float *w, float *h) {
@@ -210,6 +265,7 @@ static void _video_report_size(void *cls, float *w_src, float *h_src, float *w, 
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_size,
                            (jfloat)*w_src, (jfloat)*h_src, (jfloat)*w, (jfloat)*h);
+    _clear_exception(env);
 }
 
 static void _display_pin(void *cls, char *pin) {
@@ -220,8 +276,10 @@ static void _display_pin(void *cls, char *pin) {
 
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
-    jstring jpin = (*env)->NewStringUTF(env, pin);
+    jstring jpin = _new_text(env, pin);
+    if (!jpin) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_display_pin, jpin);
+    _clear_exception(env);
     (*env)->DeleteLocalRef(env, jpin);
 }
 
@@ -258,31 +316,35 @@ static void _audio_stop_coverart_rendering(void *cls) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_audio_teardown);
+    _clear_exception(env);
 }
 static void _video_flush(void *cls) { LOGI("video_flush"); }
 static double _audio_set_client_volume(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
     if (!env) return 0.0;
-    return (double)(*env)->CallFloatMethod(env, ctx->callback_obj, ctx->on_client_volume_query);
+    const jfloat volume = (*env)->CallFloatMethod(env, ctx->callback_obj, ctx->on_client_volume_query);
+    return _clear_exception(env) ? 0.0 : (double)volume;
 }
 static void _audio_set_metadata(void *cls, const void *buf, int len) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
-    if (!env || !buf || len <= 0) return;
-    jbyteArray arr = (*env)->NewByteArray(env, len);
-    (*env)->SetByteArrayRegion(env, arr, 0, len, (jbyte *)buf);
+    if (!env) return;
+    jbyteArray arr = _new_bytes(env, buf, len, MAX_METADATA_BYTES, "metadata");
+    if (!arr) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_metadata, arr);
+    _clear_exception(env);
     (*env)->DeleteLocalRef(env, arr);
 }
 
 static void _audio_set_coverart(void *cls, const void *buf, int len) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
-    if (!env || !buf || len <= 0) return;
-    jbyteArray arr = (*env)->NewByteArray(env, len);
-    (*env)->SetByteArrayRegion(env, arr, 0, len, (jbyte *)buf);
+    if (!env) return;
+    jbyteArray arr = _new_bytes(env, buf, len, MAX_COVERART_BYTES, "cover art");
+    if (!arr) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_coverart, arr);
+    _clear_exception(env);
     (*env)->DeleteLocalRef(env, arr);
 }
 
@@ -290,9 +352,12 @@ static void _audio_remote_control_id(void *cls, const char *dacp_id, const char 
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
-    jstring jdacp = (*env)->NewStringUTF(env, dacp_id ? dacp_id : "");
-    jstring jremote = (*env)->NewStringUTF(env, active_remote ? active_remote : "");
-    (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_dacp_id, jdacp, jremote);
+    jstring jdacp = _new_text(env, dacp_id);
+    jstring jremote = _new_text(env, active_remote);
+    if (jdacp && jremote) {
+        (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_dacp_id, jdacp, jremote);
+        _clear_exception(env);
+    }
     (*env)->DeleteLocalRef(env, jdacp);
     (*env)->DeleteLocalRef(env, jremote);
 }
@@ -303,6 +368,7 @@ static void _audio_set_progress(void *cls, uint32_t *start, uint32_t *curr, uint
     if (!env || !start || !curr || !end) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_progress,
                            (jlong)*start, (jlong)*curr, (jlong)*end);
+    _clear_exception(env);
 }
 
 static void _mirror_video_running(void *cls, bool running) {
@@ -311,22 +377,37 @@ static void _mirror_video_running(void *cls, bool running) {
     if (!env) return;
     LOGI("mirror running: %d", running);
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_mirror_running, (jboolean)running);
+    _clear_exception(env);
 }
+
+/* GlassOS: jqssun stopped at 16 devices, so the 17th had to enter the PIN every time; now the oldest goes. A device
+   that pairs again counts as the newest. device_id and name are not used and may be NULL. */
 static void _register_client(void *cls, const char *device_id, const char *pk_str, const char *name) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     (void)device_id; (void)name;
-    if (ctx->registered_count >= 16) return;
-    for (int i = 0; i < ctx->registered_count; i++) {
-        if (ctx->registered_keys[i] && strcmp(ctx->registered_keys[i], pk_str) == 0) return;
+    if (!pk_str) return;
+    char **keys = ctx->registered_keys;
+    const int max = sizeof(ctx->registered_keys) / sizeof(ctx->registered_keys[0]);
+    int at = 0;
+    while (at < ctx->registered_count && strcmp(keys[at], pk_str) != 0) at++;
+    char *key = at < ctx->registered_count ? keys[at] : strdup(pk_str);
+    if (!key) return;
+    if (at == max) {
+        at = 0;
+        free(keys[0]);
+    } else if (at == ctx->registered_count) {
+        ctx->registered_count++;
     }
-    ctx->registered_keys[ctx->registered_count++] = strdup(pk_str);
-    LOGI("registered client pk (slot %d)", ctx->registered_count);
+    memmove(&keys[at], &keys[at + 1], (ctx->registered_count - 1 - at) * sizeof(keys[0]));
+    keys[ctx->registered_count - 1] = key;
+    LOGI("registered client pk (%d known)", ctx->registered_count);
 }
 
 static bool _check_register(void *cls, const char *pk_str) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    if (!pk_str) return false;
     for (int i = 0; i < ctx->registered_count; i++) {
-        if (ctx->registered_keys[i] && strcmp(ctx->registered_keys[i], pk_str) == 0) return true;
+        if (strcmp(ctx->registered_keys[i], pk_str) == 0) return true;
     }
     return false;
 }
@@ -342,8 +423,10 @@ static void _video_play(void *cls, const char *location, const float start_posit
     android_callbacks_update_playback_info(ctx, start_position, 0.0, 0.0f, 0);
     JNIEnv *env = _get_env(ctx);
     if (!env || !location) return;
-    jstring jloc = (*env)->NewStringUTF(env, location);
+    jstring jloc = _new_text(env, location);
+    if (!jloc) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_play, jloc, (jfloat)start_position);
+    _clear_exception(env);
     (*env)->DeleteLocalRef(env, jloc);
 }
 
@@ -366,6 +449,7 @@ static void _video_scrub(void *cls, const float position) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_scrub, (jfloat)position);
+    _clear_exception(env);
 }
 
 static void _video_rate(void *cls, const float rate) {
@@ -373,6 +457,7 @@ static void _video_rate(void *cls, const float rate) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_rate, (jfloat)rate);
+    _clear_exception(env);
 }
 
 static void _video_stop(void *cls) {
@@ -381,6 +466,7 @@ static void _video_stop(void *cls) {
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_stop);
+    _clear_exception(env);
 }
 
 /* httpd thread: reads the kotlin-pushed snapshot, never calls into the player */
@@ -401,6 +487,7 @@ static void _video_acquire_playback_info(void *cls, playback_info_t *info) {
     JNIEnv *env = _get_env(ctx);
     if (env) {
         (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_session_poll);
+        _clear_exception(env);
     }
 }
 

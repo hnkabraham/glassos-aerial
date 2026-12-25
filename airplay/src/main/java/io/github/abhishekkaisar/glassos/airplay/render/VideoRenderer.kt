@@ -8,6 +8,8 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import io.github.abhishekkaisar.glassos.airplay.render.DecoderSelector.Companion.videoCaps
@@ -21,6 +23,8 @@ class VideoRenderer(ctx: Context) {
     private var hevcDecoder: MediaCodecInfo? = null
     private var maxFps = 0
     private var codec: MediaCodec? = null
+    /** GlassOS: takes [codec]'s output; there is one exactly while there is a codec. */
+    private var drain: Drain? = null
     private var displaySurface: Surface? = null
     private var currentH265 = false
     private var videoWidth = 0
@@ -98,6 +102,7 @@ class VideoRenderer(ctx: Context) {
     // codec per mirror session; pipeline persists across sessions
     fun startSession() = synchronized(lock) {
         _resetStats()
+        pipeline.forgetFrame()
         accepting = true
     }
 
@@ -147,6 +152,14 @@ class VideoRenderer(ctx: Context) {
             _updateStats(data.size)
             if (videoWidth == 0 || videoHeight == 0) return
 
+            drain?.error?.let {
+                Log.w(TAG, "Codec error, resetting", it)
+                stopCodec()
+            }
+            if (codec != null && !pipeline.running) {
+                Log.w(TAG, "Video pipeline gone, resetting")
+                stopCodec()
+            }
             if (codec == null || isH265 != currentH265) {
                 // a stale reference frame decodes to corruption, so wait for a keyframe to (re)start
                 if (!_isKeyframe(data, isH265)) {
@@ -159,7 +172,6 @@ class VideoRenderer(ctx: Context) {
             try {
                 if (codec == null) startCodec(isH265)
                 _feedToCodec(data, ntpTimeNs)
-                drainOutput()
             } catch (e: Exception) {
                 Log.w(TAG, "Codec error, resetting", e)
                 stopCodec()
@@ -181,7 +193,6 @@ class VideoRenderer(ctx: Context) {
                 firstFrameQueued = true
                 return
             }
-            drainOutput()
         }
         droppedFrames++
         Log.w(TAG, "Decoder input queue full; dropping frame. drops=$droppedFrames")
@@ -264,57 +275,100 @@ class VideoRenderer(ctx: Context) {
     }
 
     private fun _startDecoder(c: MediaCodec, format: MediaFormat, surface: Surface, h265: Boolean) {
+        val d = Drain(c)
         try {
             c.configure(format, surface, null, 0)
             c.start()
-        } catch (e: Exception) {
+            codecName = (if (h265) "H.265" else "H.264") + " (${c.name})"
+            d.start()
+        } catch (e: Throwable) {
+            // GlassOS: Throwable, as a thread that cannot start is an OutOfMemoryError
             try { c.release() } catch (_: Exception) {}
             throw e
         }
         codec = c
-        codecName = (if (h265) "H.265" else "H.264") + " (${c.name})"
+        drain = d
     }
 
     private fun stopCodec() {
+        // GlassOS: before the codec stops, and before its counters below start over
+        drain?.finish()
+        drain = null
         _frameIntervalIdx = 0
         _frameIntervalCount = 0
         _lastOutputFrameNs = 0L
         _ptsBaseUs = Long.MIN_VALUE
         _wallBaseNs = 0L
         codec?.let {
-            try {
-                it.stop()
-                it.release()
-            } catch (_: Exception) {}
+            // GlassOS: a codec in error throws from stop, and still holds its decoder until release
+            try { it.stop() } catch (e: Exception) { Log.w(TAG, "codec stop failed", e) }
+            try { it.release() } catch (e: Exception) { Log.w(TAG, "codec release failed", e) }
             // GlassOS: so a log shows the mirror's decoder gone before the scenery's opens
             Log.i(TAG, "Video codec released ($codecName)")
         }
         codec = null
     }
 
-    private fun drainOutput() {
-        val c = codec ?: return
-        val info = MediaCodec.BufferInfo()
-        while (true) {
-            val idx = c.dequeueOutputBuffer(info, 0)
-            if (idx < 0) break
-            _recordOutputFrameTime()
-            decodedFrames++
-            if (!firstFrameDecoded) {
-                firstFrameDecoded = true
-                Log.i(TAG, "first frame decoded ($codecName)")
-            }
-            if (scheduledOutputBufferRelease) {
-                // schedule frame at VSYNC matching its NTP presentation time
-                val ptsUs = info.presentationTimeUs
-                if (_ptsBaseUs == Long.MIN_VALUE) {
-                    _ptsBaseUs = ptsUs
-                    _wallBaseNs = System.nanoTime()
+    /**
+     * GlassOS: takes the frames of codec [c] as soon as they are decoded. jqssun drained the output while feeding the
+     * next frame, so the last one before the picture went still stayed in the decoder. No other thread calls
+     * dequeueOutputBuffer or releaseOutputBuffer. It must never take [lock]: stopCodec holds that while it waits for
+     * this thread. An error only sets [error]; feedFrame, which owns the codec, resets it.
+     */
+    private inner class Drain(private val c: MediaCodec) : Thread("VideoDrain") {
+        @Volatile var error: Exception? = null; private set
+        @Volatile private var finishing = false
+
+        override fun run() {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            val info = MediaCodec.BufferInfo()
+            try {
+                while (!finishing) {
+                    val idx = c.dequeueOutputBuffer(info, DRAIN_WAIT_US)
+                    // negative: nothing yet, or only a new output format
+                    if (idx >= 0) _releaseOutput(c, idx, info.presentationTimeUs)
                 }
-                c.releaseOutputBuffer(idx, _wallBaseNs + (ptsUs - _ptsBaseUs) * 1000L)
-            } else {
-                c.releaseOutputBuffer(idx, true)
+            } catch (e: Exception) {
+                error = e
             }
+        }
+
+        /** Returns once the thread has ended (at most [DRAIN_WAIT_US] and one frame), so the codec can be stopped. */
+        fun finish() {
+            finishing = true
+            // An interrupt (the debug feed's end) must not leave the thread behind on a released codec.
+            var interrupted = false
+            val end = SystemClock.uptimeMillis() + DRAIN_JOIN_MS
+            while (isAlive) {
+                val left = end - SystemClock.uptimeMillis()
+                if (left <= 0) {
+                    // Stuck in the media service: stopping the codec is what gets it out, with an exception it catches.
+                    Log.w(TAG, "drain thread still busy after $DRAIN_JOIN_MS ms")
+                    break
+                }
+                try { join(left) } catch (_: InterruptedException) { interrupted = true }
+            }
+            if (interrupted) currentThread().interrupt()
+        }
+    }
+
+    // drain thread
+    private fun _releaseOutput(c: MediaCodec, idx: Int, ptsUs: Long) {
+        _recordOutputFrameTime()
+        decodedFrames++
+        if (!firstFrameDecoded) {
+            firstFrameDecoded = true
+            Log.i(TAG, "first frame decoded ($codecName)")
+        }
+        if (scheduledOutputBufferRelease) {
+            // schedule frame at VSYNC matching its NTP presentation time
+            if (_ptsBaseUs == Long.MIN_VALUE) {
+                _ptsBaseUs = ptsUs
+                _wallBaseNs = System.nanoTime()
+            }
+            c.releaseOutputBuffer(idx, _wallBaseNs + (ptsUs - _ptsBaseUs) * 1000L)
+        } else {
+            c.releaseOutputBuffer(idx, true)
         }
     }
 
@@ -325,7 +379,8 @@ class VideoRenderer(ctx: Context) {
         _resetStats()
     }
 
-    private fun _recordOutputFrameTime() {
+    // GlassOS: the drain thread records, the feeding thread computes; this monitor guards only the intervals
+    private fun _recordOutputFrameTime() = synchronized(_frameIntervalsNs) {
         val now = System.nanoTime()
         if (_lastOutputFrameNs > 0) {
             _frameIntervalsNs[_frameIntervalIdx % _frameIntervalsNs.size] = now - _lastOutputFrameNs
@@ -335,7 +390,7 @@ class VideoRenderer(ctx: Context) {
         _lastOutputFrameNs = now
     }
 
-    private fun _computeFramePacingJitterUs(): Long {
+    private fun _computeFramePacingJitterUs(): Long = synchronized(_frameIntervalsNs) {
         val count = _frameIntervalCount.coerceAtMost(_frameIntervalsNs.size)
         if (count < 2) return 0
 
@@ -358,5 +413,7 @@ class VideoRenderer(ctx: Context) {
         private const val FEED_RETRIES = 10
         private const val FIRST_FEED_RETRIES = 50
         private const val DETACH_WAIT_MS = 500L
+        private const val DRAIN_WAIT_US = 20_000L
+        private const val DRAIN_JOIN_MS = 2_000L
     }
 }

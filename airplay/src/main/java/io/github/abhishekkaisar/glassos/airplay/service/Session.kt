@@ -25,6 +25,8 @@ internal class Session(private val clock: () -> Long) {
     var videoHeight = 0
     /** Music streaming, not the audio of a mirrored screen. */
     var audioOnly = false
+    /** GlassOS: the audio stream set up last is music, not a mirrored screen's sound, and was not torn down since. */
+    private var musicStream = false
     var pin: String? = null
     var track = TrackInfo()
     var positionMs = 0L
@@ -40,6 +42,25 @@ internal class Session(private val clock: () -> Long) {
             audioOnly && connections > 0 -> Mode.AUDIO
             else -> Mode.IDLE
         }
+
+    /** GlassOS: the sender set up its audio stream: [music], or the sound of its mirrored screen. */
+    fun audioStarts(music: Boolean) {
+        musicStream = music
+    }
+
+    fun audioEnds() {
+        musicStream = false
+    }
+
+    /**
+     * GlassOS: mirroring starts or ends. Returns whether the senders are streaming music from here on ([audioOnly]):
+     * never as it starts, and as it ends only when the audio stream still up is music. Its own sound is not.
+     */
+    fun mirroring(running: Boolean): Boolean {
+        mirrorRunning = running
+        if (!running) mirrorSized = false
+        return !running && musicStream
+    }
 
     /** The track position, extrapolated from the last progress report while playing. */
     fun currentPositionMs(): Long {
@@ -86,6 +107,7 @@ internal class Session(private val clock: () -> Long) {
     fun sendersGone() {
         connections = 0
         audioOnly = false
+        musicStream = false
         clearTrack()
     }
 
@@ -97,5 +119,16 @@ internal class Session(private val clock: () -> Long) {
         videoHeight = 0
         pin = null
         playing = true
+    }
+
+    companion object {
+        /** Twice 4K, the most any sender mirrors. */
+        private const val MAX_SIDE = 8192
+
+        /** GlassOS: a mirror stream's size in pixels from the unchecked floats it sends, or null when that is no size. */
+        fun videoSize(w: Float, h: Float): Pair<Int, Int>? {
+            val size = w.toInt() to h.toInt()
+            return size.takeIf { it.first in 1..MAX_SIDE && it.second in 1..MAX_SIDE }
+        }
     }
 }

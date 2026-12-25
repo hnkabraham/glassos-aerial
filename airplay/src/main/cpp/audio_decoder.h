@@ -9,6 +9,7 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -260,7 +261,12 @@ private:
         AMediaCodecBufferInfo info;
         while (mDrainRun.load(std::memory_order_relaxed)) {
             ssize_t oi = AMediaCodec_dequeueOutputBuffer(mCodec, &info, DRAIN_TIMEOUT_US);
-            if (oi < 0) continue;  // timeout / format / buffers changed
+            if (oi < 0) {  // timeout / format / buffers changed
+                // GlassOS: a codec that failed answers at once: no busy loop until it is replaced
+                if (oi < AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
+                    std::this_thread::sleep_for(std::chrono::microseconds(DRAIN_TIMEOUT_US));
+                continue;
+            }
             size_t osz = 0;
             uint8_t *out = AMediaCodec_getOutputBuffer(mCodec, (size_t)oi, &osz);
             if (out && info.size > 0) {

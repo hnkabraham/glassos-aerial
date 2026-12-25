@@ -46,8 +46,9 @@ object ReceiverScreen {
     }
 
     /**
-     * A PIN, a mirrored screen, a video, or music with its track known: what the screen shows a session for. Music
-     * without a track (a sender that just stopped mirroring) is not: the screen goes back to what was there.
+     * A PIN, a mirrored screen, a video, or music with its track known: what the screen shows a session for. A sender
+     * that stopped mirroring and stays connected (idle, or music without a track yet) is not: the screen goes back to
+     * what was there.
      */
     private fun inSession(s: AirPlayStatus) = s.state == State.RUNNING &&
         (s.pin != null || s.mode == Mode.MIRROR || s.mode == Mode.VIDEO || (s.mode == Mode.AUDIO && s.title.isNotEmpty()))

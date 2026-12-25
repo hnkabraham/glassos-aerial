@@ -93,6 +93,13 @@
 - **Control Center > Screen Mirroring:** a new tile (GlassOS's own symbol: a TV showing a phone's screen) turns it on and off; during a session it reads Mirroring, Playing or PIN shown and brings the receiver screen up. A quick off and on is serialised: the start waits for the receiver to say it stopped, and it starts again in the same process.
 - The receiver screen: the mirrored picture sized to fit, a Disconnect button, the PIN on screen, Back hides it while mirroring goes on. Scenery stops for the session and plays again after it, screensaver included.
 - Starts again after a reboot (BOOT_COMPLETED, QUICKBOOT_POWERON) and an update (MY_PACKAGE_REPLACED) when it is on, and when the home comes back to a launcher that lost track of it; never on LOCKED_BOOT_COMPLETED.
+- **Screen Mirroring, hardened:** the receiver was tested with hostile input for the first time and failed much of it: a
+  device on the same network could skip **Require PIN**, end somebody else's session, or crash or hang the receiver with
+  one bad request. Now an unpaired device can only pair, every length from a sender is checked, a stalled connection
+  holds up nobody, and turning mirroring off takes effect at once. The last frame before the picture goes still is
+  shown, the TV's volume comes back when a sender leaves at volume 0, a second bad frame no longer ends the picture, and
+  a 17th sender can pair. `tools/airplay/hosttest/run.sh` sends the library 113 cases of normal and hostile input under
+  sanitizers (20 of the first 74 passed before); CI runs it on every pull request.
 - Backups carry Screen Mirroring on/off, TV name, Require PIN, Resolution and Sender controls TV volume, validated on import, only where Screen Mirroring is available; restoring one that turns it on says so first. Never the pairing identity, the receiver's private files or its advanced settings.
 - Require PIN: the code is shown on the TV only (not in the notification). UxPlay patch 0011 keeps pair-setup-pin's steps in order and adds a growing wait after wrong codes and a new code after three. Patch 0012 answers a malformed pairing key with an error instead of a crash; before it, any device on the network could stop the receiver this way, with or without Require PIN.
 - **About:** Apple's trademarks, the Screen Mirroring components, "you may redistribute it under the GNU GPL v3", and **Open-source licences**, a D-pad reader for every licence text in the app (Up and Down scroll; Fast forward and Rewind turn a page).

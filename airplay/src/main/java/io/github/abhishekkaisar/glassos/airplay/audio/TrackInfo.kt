@@ -14,17 +14,22 @@ data class TrackInfo(
     val durationMs: Long = 0,
 ) {
     companion object {
+        /** GlassOS: longer texts are cut: they go to the screen, the notification and the launcher. */
+        const val MAX_TEXT = 512
+
         fun fromDmap(map: Map<String, Any>): TrackInfo {
             // DMAP data is often wrapped in mlit container
             val flat = _flatten(map)
             return TrackInfo(
-                title = flat["minm"] as? String ?: "",
-                artist = flat["asar"] as? String ?: "",
-                album = flat["asal"] as? String ?: "",
-                genre = flat["asgn"] as? String ?: "",
+                title = _text(flat["minm"]),
+                artist = _text(flat["asar"]),
+                album = _text(flat["asal"]),
+                genre = _text(flat["asgn"]),
                 durationMs = (flat["astm"] as? Long) ?: 0L,
             )
         }
+
+        private fun _text(v: Any?) = (v as? String ?: "").take(MAX_TEXT)
 
         @Suppress("UNCHECKED_CAST")
         private fun _flatten(map: Map<String, Any>): Map<String, Any> {

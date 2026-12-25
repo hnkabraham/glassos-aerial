@@ -10,6 +10,9 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -23,7 +26,8 @@ class VideoPipeline {
 
     private val lock = Object()
     private var thread: Thread? = null
-    @Volatile private var running = false
+    /** GlassOS: from [start] until [release], or until the gl thread gives up (GL did not start, or its context was lost). */
+    @Volatile var running = false; private set
 
     private var egl: EglCore? = null
     private var window: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -36,12 +40,17 @@ class VideoPipeline {
     private var aTex = 0
     private var uTexMatrix = 0
     private val texMatrix = FloatArray(16)
-    private var hasFrame = false
+    // GlassOS: volatile, forgetFrame clears it from another thread
+    @Volatile private var hasFrame = false
 
     private var surfaceTexture: SurfaceTexture? = null
     var inputSurface: Surface? = null; private set
 
-    @Volatile private var frameAvailable = false
+    // GlassOS: frames signalled and not consumed yet (under lock). Counted: with a flag, two that came before the gl
+    // thread woke up were one, and the last frame before the picture goes still waited for the next one.
+    private var framesPending = 0
+    // GlassOS: takes the SurfaceTexture's callbacks, which came through the main thread; owned by the gl thread
+    private var frameThread: HandlerThread? = null
     private var pendingDisplay: Surface? = null
     private var displayDirty = false
     // GlassOS: display changes asked for and applied by the gl thread (under lock), so a detach can wait for it
@@ -60,12 +69,21 @@ class VideoPipeline {
         headlessFrames = 0
     }
 
+    // GlassOS: the pipeline outlives a session: a screen that opens for the next one must not get this one's last frame
+    fun forgetFrame() {
+        hasFrame = false
+    }
+
     fun start() = synchronized(lock) {
         if (running) return@synchronized
         running = true
         // GlassOS: a screen attached before this start (or kept from the last one) is bound by the new GL thread
         displayDirty = pendingDisplay != null
-        thread = Thread({ _loop() }, "VideoPipeline").also { it.start() }
+        framesPending = 0
+        thread = Thread({ _loop() }, "VideoPipeline").also {
+            // GlassOS: no memory for a thread: the next start tries again
+            try { it.start() } catch (e: Throwable) { running = false; throw e }
+        }
         while (inputSurface == null && running) lock.wait()
     }
 
@@ -114,8 +132,10 @@ class VideoPipeline {
         try {
             egl = EglCore()
             _initGl()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // GlassOS: Throwable, as a thread that cannot start is an OutOfMemoryError
             Log.e(TAG, "GL init failed", e)
+            _releaseGl()
             synchronized(lock) { running = false; lock.notifyAll() }
             return
         }
@@ -124,21 +144,22 @@ class VideoPipeline {
             inputSurface = Surface(surfaceTexture)
             lock.notifyAll()
         }
+        var refused = 0
         while (true) {
             var newDisplay: Surface? = null
             var displayChanged = false
             var doFrame = false
             var request = 0
             synchronized(lock) {
-                while (running && !frameAvailable && !displayDirty) lock.wait()
+                while (running && framesPending == 0 && !displayDirty) lock.wait()
                 if (running && displayDirty) {
                     newDisplay = pendingDisplay
                     displayChanged = true
                     displayDirty = false
                     request = displayRequests
                 }
-                if (running && frameAvailable) {
-                    frameAvailable = false
+                if (running && framesPending > 0) {
+                    framesPending--
                     doFrame = true
                 }
             }
@@ -150,9 +171,19 @@ class VideoPipeline {
                     lock.notifyAll()
                 }
             }
-            if (doFrame) _consumeAndDraw()
+            if (doFrame) try {
+                _consumeAndDraw()
+                refused = 0
+            } catch (e: RuntimeException) {
+                // GlassOS: updateTexImage refused the frame (a lost screen does not throw, its swap only fails). One
+                // frame is no loss, and the screen stays; a lost GL context refuses them all, so this thread ends then
+                // and VideoRenderer starts a new one with its next codec.
+                Log.w(TAG, "frame not drawn", e)
+                if (++refused == MAX_REFUSED) break
+            }
         }
         _releaseGl()
+        synchronized(lock) { running = false; lock.notifyAll() }
     }
 
     private fun _bindDisplay(surface: Surface?) {
@@ -182,6 +213,8 @@ class VideoPipeline {
             // no display: keep consuming so decoder doesn't stall
             egl.makeCurrent()
             st.updateTexImage()
+            // GlassOS: a screen attached later draws this frame, with its own matrix
+            st.getTransformMatrix(texMatrix)
             hasFrame = true
             headlessFrames++
             return
@@ -224,11 +257,13 @@ class VideoPipeline {
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        val frames = HandlerThread("VideoFrames", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
+        frameThread = frames
         surfaceTexture = SurfaceTexture(oesTex).also {
             if (videoW > 0 && videoH > 0) it.setDefaultBufferSize(videoW, videoH)
-            it.setOnFrameAvailableListener {
-                synchronized(lock) { frameAvailable = true; lock.notifyAll() }
-            }
+            it.setOnFrameAvailableListener({
+                synchronized(lock) { framesPending++; lock.notifyAll() }
+            }, Handler(frames.looper))
         }
     }
 
@@ -255,6 +290,11 @@ class VideoPipeline {
     }
 
     private fun _releaseGl() {
+        // GlassOS: the callbacks end first (nothing here holds the lock they take), so none reaches the next start
+        surfaceTexture?.setOnFrameAvailableListener(null)
+        frameThread?.let { it.quit(); it.join() }
+        frameThread = null
+        hasFrame = false
         surfaceTexture?.release()
         surfaceTexture = null
         inputSurface?.release()
@@ -269,6 +309,8 @@ class VideoPipeline {
 
     companion object {
         private const val TAG = "VideoPipeline"
+        /** GlassOS: frames refused in a row before the gl thread takes its context for lost. */
+        private const val MAX_REFUSED = 10
 
         private val POS = _fb(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
         private val TEX = _fb(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
