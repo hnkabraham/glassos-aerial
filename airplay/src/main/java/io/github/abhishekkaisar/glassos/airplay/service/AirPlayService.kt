@@ -124,7 +124,11 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     private var exitPending = false
     /** Bumped by every scheduled or cancelled exit: an exit waiting on the worker belongs to one of them only. */
     private var exitToken = 0
-    private var activityVisible = false
+    /** The receiver screen that shows, if one does. */
+    private var screen: Any? = null
+    private val activityVisible get() = screen != null
+    /** That screen is closing: it cannot take up what starts now, a new one has to. */
+    private var screenCloses = false
     /** Back hid the receiver screen during this session: the session does not bring it back by itself. */
     private var userHid = false
     /** Debug builds: an MP4 played in as a mirror session (airplay-debug feed-mp4). */
@@ -333,12 +337,29 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
 
     fun clearVideoSurface(surface: Surface) = videoRenderer.clearSurface(surface)
 
-    /** The receiver screen shows (or not): the process stays when STOP comes while it shows. */
-    fun setActivityVisible(visible: Boolean) {
-        activityVisible = visible
-        if (visible) main.removeCallbacks(openCheck)
+    /**
+     * The receiver screen [who] shows (or not): the process stays when STOP comes while it shows. One that closes may
+     * say so after the next one shows.
+     */
+    fun setActivityVisible(who: Any, visible: Boolean) {
+        if (visible) {
+            screen = who
+            main.removeCallbacks(openCheck)
+        } else {
+            if (screen !== who) return
+            screen = null
+        }
+        screenCloses = false
         pushStatus()
     }
+
+    /** [who] is about to close, though it shows for a moment longer: a stream that starts meanwhile opens another. */
+    fun screenCloses(who: Any) {
+        if (screen === who) screenCloses = true
+    }
+
+    /** Back hid the session: a screen that came for a code goes with it. */
+    val hidden: Boolean get() = userHid
 
     /**
      * Back on the receiver screen: it goes, the session goes on (a mirrored screen keeps decoding, headless) and does
@@ -351,7 +372,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
 
     /** Brings the receiver screen up for [t], if the launch policy says so. Main thread. */
     private fun openScreen(t: Trigger) {
-        if (state != State.RUNNING || !ReceiverScreen.opens(t, activityVisible, userHid)) return
+        if (state != State.RUNNING || !ReceiverScreen.opens(t, activityVisible && !screenCloses, userHid)) return
         // Allowed while GlassOS has a window on screen (the home, this screen) or holds Display over other apps;
         // otherwise Android 10 and later drop the start without an error, and the session goes on headless.
         try {
@@ -720,7 +741,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         audioRenderer.start()
         audioRenderer.setFormat(ct, spf)
         onMain {
-            clearPin()
+            if (session.pinDone) clearPin()
             session.audioStarts(music = !usingScreen)
             if (!usingScreen) {
                 setPlaying(true)
@@ -736,7 +757,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         val size = Session.videoSize(w, h)
         if (size != null) videoRenderer.setResolution(size.first, size.second)
         onMain {
-            clearPin()
+            if (session.pinDone) clearPin()
             if (size != null) {
                 session.videoWidth = size.first
                 session.videoHeight = size.second
@@ -779,7 +800,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     override fun onConnectionInit() {
         liveConnections.incrementAndGet()
         onMain {
-            session.connections++
+            session.senderCame()
             if (session.connections == 1) acquireWakeLock()
             pushStatus()
             Log.i(TAG, "sender connected (${session.connections})")
@@ -805,16 +826,14 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     }
 
     override fun onDisplayPin(pin: String) = onMain {
-        if (session.pin != pin) {
-            session.pin = pin
+        if (session.pinAsked(pin)) {
             pushStatus()
             updateNotification()
         }
         // The device that asked may be gone, or never enter it.
         main.removeCallbacks(pinExpires)
         main.postDelayed(pinExpires, PIN_SHOWN_MS)
-        // The PIN is only on the TV: the screen comes up for it even after Back hid the session.
-        userHid = false
+        // The PIN is only on the TV: the screen comes up for it even after Back hid the session, until it is gone.
         openScreen(Trigger.PIN)
     }
 
@@ -895,7 +914,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     private fun clearPin() {
         main.removeCallbacks(pinExpires)
         if (session.pin == null) return
-        session.pin = null
+        session.pinCleared()
         updateNotification()
     }
 
@@ -989,6 +1008,8 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         val idx = serverPreZeroIdx
         serverPreZeroIdx = -1
         if (idx > 0 && audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+            // The next sender may be there when the system reports it: nobody pressed a volume key.
+            pendingServerVolEchoes++
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
         }
     }

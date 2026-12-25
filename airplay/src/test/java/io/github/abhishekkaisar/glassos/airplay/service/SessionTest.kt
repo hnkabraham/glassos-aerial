@@ -115,6 +115,34 @@ class SessionTest {
         assertEquals("", s.track.title)
     }
 
+    @Test fun theCodeIsDoneOnceTheDeviceThatAskedStreams() {
+        val s = session()
+        assertTrue(s.pinAsked("1234"))
+        assertFalse(s.pinDone)
+        s.senderCame()
+        assertTrue(s.pinDone)
+        s.pinCleared()
+        assertFalse(s.pinDone)
+    }
+
+    @Test fun aMirroredPhoneThatTurnsLeavesTheCodeAnotherDeviceAskedFor() {
+        val s = session()
+        s.pinAsked("1234")
+        s.senderCame()
+        s.pinCleared()
+        s.mirror(true)
+        // The second device asks: twice, as one that tries again does.
+        assertTrue(s.pinAsked("5678"))
+        assertFalse(s.pinAsked("5678"))
+        assertFalse("the first one's picture changes its size", s.pinDone)
+        // It gives the code and takes over: the first sender's end is reported before it counts.
+        s.connections = 0
+        s.sendersGone()
+        assertEquals("5678", s.pin)
+        s.senderCame()
+        assertTrue(s.pinDone)
+    }
+
     @Test fun aMirrorSizeIsOnlyWhatAScreenCanHave() {
         assertEquals(1920 to 1080, Session.videoSize(1920f, 1080f))
         assertEquals("portrait", 498 to 1080, Session.videoSize(498f, 1080f))

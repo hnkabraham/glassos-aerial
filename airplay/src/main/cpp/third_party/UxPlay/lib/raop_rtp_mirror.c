@@ -239,6 +239,15 @@ raop_rtp_mirror_prepare_socket(raop_rtp_mirror_t *raop_rtp_mirror, int fd)
     return true;
 }
 
+/* GlassOS: whether the other end has closed a connection that nothing was read from yet */
+static bool
+socket_is_closed(int fd)
+{
+    char byte;
+    int ret = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return ret == 0 || (ret == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
 /* GlassOS: ends a data connection, with what had come of its packet */
 static void
 raop_rtp_mirror_drop_stream(int *stream_fd, unsigned char **payload, bool *have_header, unsigned int *readstart)
@@ -358,6 +367,10 @@ raop_rtp_mirror_thread(void *arg)
                 break;
             }
             bool from_sender = raop_ntp_is_sender_address(raop_rtp_mirror->ntp, &saddr);
+            if (other_fd != -1 && socket_is_closed(other_fd)) {
+                CLOSESOCKET(other_fd);
+                other_fd = -1;
+            }
             if ((!from_sender && (sender_seen || stream_fd != -1 || other_fd != -1)) ||
                 !raop_rtp_mirror_prepare_socket(raop_rtp_mirror, fd)) {
                 CLOSESOCKET(fd);
@@ -380,7 +393,7 @@ raop_rtp_mirror_thread(void *arg)
                 mirror_buffer_init_aes(raop_rtp_mirror->buffer, &raop_rtp_mirror->stream_connection_id);
                 codec = VIDEO_CODEC_UNKNOWN;
                 h265_video = false;
-                unsupported_codec = false;
+                conn_reset = false;
                 free(sps_pps);
                 sps_pps = NULL;
                 prepend_sps_pps = false;
@@ -404,8 +417,7 @@ raop_rtp_mirror_thread(void *arg)
                     logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                                "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
                     /* GlassOS: close our end too, then wait for another connection */
-                    CLOSESOCKET(stream_fd);
-                    stream_fd = -1;
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
                     continue;
                 } else if (ret == -1) {
                     int sock_err = SOCKET_GET_ERROR();
@@ -433,8 +445,7 @@ raop_rtp_mirror_thread(void *arg)
                     /* GlassOS: without the payload the next packet cannot be found either */
                     logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
                                "raop_rtp_mirror: no room for a payload of %u bytes, closing the connection", announced);
-                    CLOSESOCKET(stream_fd);
-                    stream_fd = -1;
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
                     continue;
                 }
                 payload_size = (int) announced;
@@ -987,6 +998,12 @@ raop_rtp_mirror_thread(void *arg)
             readstart = 0;
             have_header = false;
             if (unsupported_codec) {
+                if (!sender_seen) {
+                    /* GlassOS: that does not end the stream of the sender, whose own connection may still come */
+                    unsupported_codec = false;
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                    continue;
+                }
                 break;
             }
         }
@@ -1038,7 +1055,8 @@ raop_rtp_mirror_init_socket(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
     }
 
     /* Listen to the data socket if using TCP */
-    if (listen(dsock, 1) < 0) {
+    /* GlassOS: with room for one, others that keep connecting could leave none for the sender */
+    if (listen(dsock, 16) < 0) {
         goto sockets_cleanup;
     }
 

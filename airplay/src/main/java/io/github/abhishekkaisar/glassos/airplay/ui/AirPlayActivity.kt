@@ -63,7 +63,7 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
             main.removeCallbacks(noReceiver)
             service = svc
             surface?.let { svc.setVideoSurface(it) }
-            if (started) svc.setActivityVisible(true)
+            if (started) svc.setActivityVisible(this@AirPlayActivity, true)
             svc.addListener(this@AirPlayActivity)
         }
 
@@ -89,13 +89,13 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
     override fun onStart() {
         super.onStart()
         started = true
-        service?.setActivityVisible(true)
+        service?.setActivityVisible(this, true)
     }
 
     override fun onStop() {
         super.onStop()
         started = false
-        service?.setActivityVisible(false)
+        service?.setActivityVisible(this, false)
     }
 
     override fun onDestroy() {
@@ -122,7 +122,7 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
         }
         val before = last
         last = s
-        val ended = if (before == null) ReceiverScreen.stale(trigger, s) else ReceiverScreen.ended(before, s)
+        val ended = if (before == null) ReceiverScreen.stale(trigger, s) else ReceiverScreen.ended(before, s, service?.hidden == true)
         if (ended && !isFinishing) {
             // "Screen Mirroring is off" stays a moment; a session that ended returns to what was there at once.
             main.removeCallbacks(close)
@@ -131,6 +131,11 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
     }
 
     private val close = Runnable { if (!isFinishing) finish() }
+
+    override fun finish() {
+        service?.screenCloses(this)
+        super.finish()
+    }
 
     // ---------- ReceiverView.Host ----------
 

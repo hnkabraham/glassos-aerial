@@ -510,12 +510,13 @@ httpd_remove_known_connections(httpd_t *httpd) {
 
 /* GlassOS: removes what httpd_remove_known_connections marked, now and not in the next round of httpd_thread: a client
  * may send the requests that start its streams together with the one that takes over, and the end of the old streams
- * must not come after their start. Only for the callbacks of httpd_thread. */
+ * must not come after their start. Only for the callbacks of httpd_thread, which name their own connection: that one is
+ * in use, and goes in the next round if it is marked too. */
 void
-httpd_remove_marked_connections(httpd_t *httpd) {
+httpd_remove_marked_connections(httpd_t *httpd, void *except) {
     for (int i = 0; i < httpd->max_connections; i++) {
         http_connection_t *connection = &httpd->connections[i];
-        if (connection->connected && httpd_is_removal_requested(httpd, connection)) {
+        if (connection->connected && connection->user_data != except && httpd_is_removal_requested(httpd, connection)) {
             httpd_remove_connection(httpd, connection, 0);
         }
     }

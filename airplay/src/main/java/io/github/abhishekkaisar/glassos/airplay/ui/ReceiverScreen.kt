@@ -59,10 +59,12 @@ object ReceiverScreen {
 
     /**
      * The screen closes by itself: the receiver stopped, or the session it showed ended (mirroring stopped, the PIN
-     * was entered or dismissed and nothing followed). Opened by SHOW with nothing playing, it stays until Back.
+     * was entered or dismissed and nothing followed). Opened by SHOW with nothing playing, it stays until Back. A
+     * session that Back had [hidden] goes back to being hidden once the code that brought the screen up is gone.
      */
-    fun ended(before: AirPlayStatus, now: AirPlayStatus): Boolean =
-        (before.state == State.RUNNING && now.state != State.RUNNING) || (inSession(before) && !inSession(now))
+    fun ended(before: AirPlayStatus, now: AirPlayStatus, hidden: Boolean = false): Boolean =
+        (before.state == State.RUNNING && now.state != State.RUNNING) || (inSession(before) && !inSession(now)) ||
+            (hidden && before.pin != null && now.pin == null)
 
     /**
      * The screen opened for [t] finds nothing to show when it first hears from the receiver (the session ended while

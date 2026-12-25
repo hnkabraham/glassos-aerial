@@ -28,7 +28,7 @@ UxPlay/
     0017-stream-thread-start-and-stop.patch  5a3e90e54a22f212e70759f8ce05bae7fc232a04f8e0f594fedb5148c22fd3a4  (GlassOS Aerial)
     0018-check-audio-and-clock-packets.patch  266c3972a23ad5e2826edd3e9707cf3d0c72847afd6be79df06800f5948a131c  (GlassOS Aerial)
     0019-limit-streams-per-setup.patch  498d0551fecf4caab8c1b90648f361277fecdbda79ce8a7db24debfe249ac66b  (GlassOS Aerial)
-    0020-streams-belong-to-their-sender.patch  aeee830865dff671fef3e093d6687802d19061e631a7840f942d652d091f7001  (GlassOS Aerial)
+    0020-streams-belong-to-their-sender.patch  38b53139ddb3c08159d4a149569099cf8eef96d1c1a3459eee17fccb34e88b7b  (GlassOS Aerial)
 
 libplist/
   upstream  https://github.com/libimobiledevice/libplist.git

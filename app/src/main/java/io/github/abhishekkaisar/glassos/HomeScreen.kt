@@ -1510,7 +1510,8 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         if (cc.isOpen || settings.isOpen || setup.isOpen || browser.isOpen || folderPanel.isOpen) return
         leaveMove()
         if (editMode) exitEdit()
-        val from = focused()
+        // Settings still closing holds the focus: it would go back to a row that no longer shows.
+        val from = if (settings.isClosing) gear else focused()
         blockHome(true)
         cc.open(from = from)
         updateHeroRunning()
@@ -1518,16 +1519,16 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
 
     /** [hadFocus]: the panel held the focus until now. Home pressed as it closed has moved it, and it stays there. */
     fun onControlCenterClosed(returnTo: View?, hadFocus: Boolean) {
-        blockHome(false)
+        syncHomeBlock()
         if (!settings.isOpen && !editMode && (hadFocus || focused() == null)) {
-            if (returnTo != null && returnTo.isAttachedToWindow && returnTo.parent != null) returnTo.requestFocus() else focusDock()
+            if (returnTo != null && returnTo.isShown) returnTo.requestFocus() else focusDock()
         }
         updateHeroRunning()
     }
 
     /** Back to the pill, unless Home moved the focus meanwhile ([hadFocus] as in [onControlCenterClosed]). */
     fun onSettingsClosed(hadFocus: Boolean) {
-        blockHome(false)
+        syncHomeBlock()
         if (!editMode && (hadFocus || focused() == null)) gear.requestFocus()
         updateHeroRunning()
     }

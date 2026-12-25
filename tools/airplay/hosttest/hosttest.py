@@ -1695,6 +1695,57 @@ def mirror_port_taken(server, head_start):
         raise Problem("wrong", "another device's connection ended the stream")
 
 
+@case("mirror-half-header", "reads the next connection from its first byte", args=(False,))
+@case("mirror-port-half-header", "reads the sender's own connection from its first byte", args=(True,))
+def mirror_half_header(server, others):
+    """A data connection that closes within a header, then the sender's own: its second one, or its first after another
+    device's was in use."""
+    address = other_address() if others else "127.0.0.1"
+    if not address:
+        return
+    s = server.sender().connect()
+    port = stream_port(s.setup_mirror())
+    first = MirrorStream(port, s.audio_key, s.stream_id, address)
+    if others:
+        time.sleep(2.5)
+    first.sock.sendall(b"\xff" * 50)
+    time.sleep(0.1)
+    first.close()
+    time.sleep(0.1)
+    show_frame(server, MirrorStream(port, s.audio_key, s.stream_id))
+
+
+@case("mirror-port-unsupported", "keeps the port open for the sender")
+def mirror_port_unsupported(server):
+    """Another device's connection is in use as the sender's own has not come, and names no codec, which ends a stream."""
+    address = other_address()
+    if not address:
+        return
+    s = server.sender().connect()
+    port = stream_port(s.setup_mirror())
+    other = MirrorStream(port, bytes(16), 1, address)
+    time.sleep(2.3)
+    other.config(b"")
+    if not other.closed():
+        raise Problem("wrong", "it kept the other device's connection")
+    if server.seen("mirror ended"):
+        raise Problem("wrong", "another device ended the stream")
+    show_frame(server, MirrorStream(port, s.audio_key, s.stream_id))
+
+
+@case("mirror-other-address-again", "takes the second connection when the first one closed")
+def mirror_other_address_again(server):
+    """A sender whose stream comes from its other address connects twice before that address is used."""
+    address = other_address()
+    if not address:
+        return
+    s = server.sender().connect()
+    port = stream_port(s.setup_mirror())
+    MirrorStream(port, s.audio_key, s.stream_id, address).close()
+    time.sleep(0.1)
+    show_frame(server, MirrorStream(port, s.audio_key, s.stream_id, address))
+
+
 @case("mirror-two-addresses", "shows a sender whose stream comes from its other address")
 def mirror_two_addresses(server):
     address = other_address()

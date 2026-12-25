@@ -370,7 +370,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                     if (authorized) {
                         logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);
                         httpd_remove_known_connections(raop->httpd);
-                        httpd_remove_marked_connections(raop->httpd);
+                        httpd_remove_marked_connections(raop->httpd, ptr);
                         if (raop->callbacks.video_reset) {
                             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
                         }

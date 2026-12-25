@@ -28,6 +28,9 @@ internal class Session(private val clock: () -> Long) {
     /** GlassOS: the audio stream set up last is music, not a mirrored screen's sound, and was not torn down since. */
     private var musicStream = false
     var pin: String? = null
+        private set
+    /** GlassOS: a sender came since the code was last asked for: with Require PIN on, only one that gave it does. */
+    private var pinGiven = false
     var track = TrackInfo()
     var positionMs = 0L
     var durationMs = 0L
@@ -42,6 +45,29 @@ internal class Session(private val clock: () -> Long) {
             audioOnly && connections > 0 -> Mode.AUDIO
             else -> Mode.IDLE
         }
+
+    /** GlassOS: a device asks for the code. Returns whether that changes what shows. */
+    fun pinAsked(code: String): Boolean {
+        pinGiven = false
+        if (pin == code) return false
+        pin = code
+        return true
+    }
+
+    fun pinCleared() {
+        pin = null
+    }
+
+    /**
+     * GlassOS: whether a stream that starts, or changes, is the one the code was for. It is not while the sender
+     * mirrors that was there before another device asked.
+     */
+    val pinDone: Boolean get() = pin != null && pinGiven
+
+    fun senderCame() {
+        connections++
+        pinGiven = true
+    }
 
     /** GlassOS: the sender set up its audio stream: [music], or the sound of its mirrored screen. */
     fun audioStarts(music: Boolean) {

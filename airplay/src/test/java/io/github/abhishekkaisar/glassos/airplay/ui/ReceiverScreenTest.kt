@@ -56,6 +56,13 @@ class ReceiverScreenTest {
         assertFalse("the code stays when the picture ends", ReceiverScreen.ended(asked, pin))
     }
 
+    @Test fun aHiddenSessionHidesAgainWhenTheCodeIsGone() {
+        val asked = mirror.copy(pin = "1234")
+        assertTrue(ReceiverScreen.ended(asked, mirror, hidden = true))
+        assertFalse("nothing closes while the code shows", ReceiverScreen.ended(asked, asked.copy(activityVisible = true), hidden = true))
+        assertFalse("not hidden", ReceiverScreen.ended(asked, mirror, hidden = false))
+    }
+
     @Test fun theScreenClosesWhenItsSessionEndsOrTheReceiverStops() {
         assertTrue(ReceiverScreen.ended(mirror, ready))
         assertTrue("sender left", ReceiverScreen.ended(mirror, ready.copy(connections = 0)))

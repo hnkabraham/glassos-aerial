@@ -56,7 +56,9 @@ The tile is never Apple's AirPlay symbol; it is GlassOS's own: a TV showing a ph
 - **Require PIN**: each sender must type a 4-digit code that the TV shows. The code appears on the TV only, never in
   logs, notifications, backups or the Mac manager. Until a sender has given it, the receiver answers only what pairing
   needs, and it cannot interrupt a sender that is connected. The receiver remembers the 16 senders that paired last,
-  until it restarts; then they pair again, so they may ask for the code again. After a wrong code the next try waits longer each time (1, 2, 4 … up to 60 seconds), and
+  until it restarts; then they pair again, so they may ask for the code again. If another
+  device is mirroring, the code shows in the corner of its picture; Back closes it, and it goes by itself after 3
+  minutes. After a wrong code the next try waits longer each time (1, 2, 4 … up to 60 seconds), and
   after three wrong codes the TV shows a new one.
 - **Resolution**: **1080p** (the default), **720p** (try it if mirroring stutters) or **Auto** (the TV's own size,
   never more than 1080p).

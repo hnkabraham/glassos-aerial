@@ -6,16 +6,18 @@ Fire TV, and no real iPhone, iPad or Mac has been tried.**
 
 ## Automated checks
 
-**185 app and 61 receiver JVM tests, 119 manager tests and 3 probe tests passed**; lint reported **0 errors** and now
-fails the build if there is one. `tools/airplay/hosttest/run.sh` passed **113 of 113** cases with AddressSanitizer and
-UndefinedBehaviorSanitizer on a Mac (Apple clang); the library before these fixes passed 20 of the first 74. CI runs the
-same cases on Ubuntu.
+**190 app and 65 receiver JVM tests, 119 manager tests and 3 probe tests passed**; lint reported **0 errors** and now
+fails the build if there is one. `tools/airplay/hosttest/run.sh` passed **122 of 122** cases with AddressSanitizer and
+UndefinedBehaviorSanitizer on a Mac (Apple clang), and again with ThreadSanitizer; the library before these fixes passed
+20 of the first 74. CI is set up to run the same cases on Ubuntu, which has not happened yet.
 
 ## Launcher
 
 | Check | Before | After |
 | --- | --- | --- |
 | Home pressed in Settings, and Back then Home | the focus left the top row, 3 of 3 | it stays, 3 of 3 |
+| Home, then Up while Settings is still closing | not run | the focus stays where Up put it, 4 of 4 |
+| App Lock: another app opened in the moment the clock moves back an hour | not run | the unlocked app asks for the code again |
 | App Lock after the clock moves back an hour | the locked app opened without a code | the lock screen shows |
 | A clip that fails to play, repaired while GlassOS runs | not run (hidden until a restart, by the code) | skipped, then tried again and played 60 s later, in the same process |
 | Sleep timer, then a restart of the device | not run (counts down but never fires, by the code) | the tile shows no timer; set it again |
@@ -31,6 +33,12 @@ The simulated phone is the one in `tools/airplay/hosttest/sender.py`, sent to th
 | Require PIN on, a device that never pairs | only `GET /info` answers; SETUP, fp-setup, RECORD, TEARDOWN, SET_PARAMETER and /play get 470 |
 | Wrong code, then the right one | refused with 470, then it pairs and mirrors |
 | 24 unpaired requests, 18 malformed ones and 6 stalled connections during a mirror session | the picture went on, a new client was answered in 0.01 s, same process |
+| Another device asks for the code during a mirror session | it shows on a card over the picture; Back closes the card alone; it goes after 3 minutes |
+| The same during a session that Back had hidden | the code shows, and Back returns to the app in front |
+| The paired phone leaves, a device that never gave the code stays connected | no sender is counted |
+| The same phone sets its stream up again 3 times; 3 other phones take over in turn | the mirrored screen shows each time, one sender counted |
+| A phone at volume 0, then another that announces 20 % | the TV goes to 0, then to 3 of 15 |
+| The clock moves back an hour during a mirror session | the picture goes on; turned off in 1.3 s |
 | Turned off with a phone and those connections attached | stopped in 1.3 s, same process |
 | Phone leaves, or mirroring is turned off, at volume 0 | the TV's volume comes back (0, then 3 as before) |
 | Three clips one after the other through the debug feed, one upright | every frame fed was decoded; the first session drew one fewer, the others all; each ended in about 1 s |
