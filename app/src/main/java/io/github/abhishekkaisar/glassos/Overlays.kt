@@ -428,17 +428,21 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
         val lockedCount = AppLock.locked.count { p -> HomeShare.apps?.any { it.pkg == p } ?: true }
         lockRow.valueView.text = if (lockedCount == 0) "Off" else if (lockedCount == 1) "1 app" else "$lockedCount apps"
         nameRow.valueView.text = act.prefs.name.ifEmpty { "Not set" }
-        countryRow.valueView.text = act.prefs.country.ifEmpty { "Not set" }.let { c -> if (c.length == 2) java.util.Locale("", c).displayCountry else c }
+        countryRow.valueView.text = java.util.Locale("", act.prefs.effectiveCountry).displayCountry
         shelfRow.valueView.text = HeroRepo.sourceLabel(act.prefs.topShelf)
         keyRow.valueView.text = when {
             act.prefs.tmdbKey.isNotEmpty() -> "Your key"
             BuildConfig.TMDB_API_KEY.isNotEmpty() -> "Built in"
             else -> "Not set"
         }
-        permsRow.valueView.text = "${Grants.ALL.count { it.isGranted(context) }} of ${Grants.ALL.size}"
+        val grants = Grants.available(context)
+        permsRow.valueView.text = "${grants.count { it.isGranted(context) }} of ${grants.size}"
         bgRow.valueView.text = WallpaperStore.label(act.prefs.scene)
-        replaceRow.valueView.text = if (act.prefs.replaceHome) "On" else "Off"
-        homeAppRow.valueView.text = if (Platform.isDefaultHome(context)) "GlassOS" else "Not GlassOS"
+        // As the default home, GlassOS opens on Home itself and the watcher never runs: there is nothing to replace.
+        val isHome = Platform.isDefaultHome(context)
+        replaceRow.available = !isHome
+        replaceRow.valueView.text = if (isHome) "Not needed" else if (act.prefs.replaceHome) "On" else "Off"
+        homeAppRow.valueView.text = if (isHome) "GlassOS" else "Not GlassOS"
         updateMirroring()
     }
 
@@ -528,6 +532,10 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
     fun open(instant: Boolean = false) {
         if (isOpen) return
         isOpen = true
+        // Still closing: its end would hide the panel again.
+        scrim.animate().cancel()
+        panel.animate().cancel()
+        afterClose = null
         // The status row follows the receiver while Settings shows.
         if (mirroring) AirPlay.addListener(mirrorListener)
         updateValues()
@@ -551,25 +559,38 @@ class SettingsView(private val act: HomeScreen) : FrameLayout(act.ctx) {
         focusStart()
     }
 
+    /** Sliding out: no longer open, but still shown and holding the focus. */
+    val isClosing: Boolean get() = !isOpen && visibility == View.VISIBLE
+    /** What [close] was asked to do once the panel is out. */
+    private var afterClose: (() -> Unit)? = null
+
+    /** Home was pressed while the panel slides out: what was to follow it (All apps, the TV's settings) does not. */
+    fun dropAfterClose() { afterClose = null }
+
     fun close(instant: Boolean = false, after: (() -> Unit)? = null) {
         if (!isOpen) return
         isOpen = false
         if (mirroring) AirPlay.removeListener(mirrorListener)
         if (instant || Effects.reduceMotion) {
+            val hadFocus = hasFocus()
             visibility = View.GONE
-            act.onSettingsClosed()
+            act.onSettingsClosed(hadFocus)
             after?.invoke()
             return
         }
+        afterClose = after
         val off = (panelW + margin).toFloat()
         scrim.animate().alpha(0f).setDuration(200).start()
         panel.animate().translationX(off).setDuration(220)
             .setInterpolator(android.view.animation.AccelerateInterpolator(1.5f))
             .setUpdateListener { invalidateDeep(panel) }
             .withEndAction {
+                val hadFocus = hasFocus()
                 visibility = View.GONE
-                act.onSettingsClosed()
-                after?.invoke()
+                act.onSettingsClosed(hadFocus)
+                val then = afterClose
+                afterClose = null
+                then?.invoke()
             }.start()
     }
 }

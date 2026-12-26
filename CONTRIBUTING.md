@@ -26,6 +26,7 @@ build OpenSSL from source. The first build downloads the OpenSSL source once, ch
 ```sh
 ./gradlew testDebugUnitTest assembleDebug lint   # app/build/outputs/apk/debug/app-debug.apk
 python3 tools/airplay/check_apk.py app/build/outputs/apk/debug/app-debug.apk   # native packaging check
+tools/airplay/hosttest/run.sh   # sends the screen-mirroring library normal and hostile input, on your computer
 ```
 
 To build without the native code (no NDK, CMake or OpenSSL needed), add `-Pglassos.airplay.native=false`. The APK
@@ -72,7 +73,8 @@ that both platforms share, say in the pull request what you could and could not 
 
 The **Build** workflow runs on every pull request and every push to `main`. It runs unit tests, builds the debug APK and checks lint with
 `./gradlew testDebugUnitTest assembleDebug lint` using no TMDB key and no signing key, checks the screen-mirroring
-libraries in the APK with `tools/airplay/check_apk.py`, and uploads the APK as an artifact so you can install it from
+libraries in the APK with `tools/airplay/check_apk.py`, sends the receiver's network code hostile input
+(`tools/airplay/hosttest`), and uploads the APK as an artifact so you can install it from
 the run page. It does not run on a device.
 
 ## Code style
@@ -101,6 +103,9 @@ keyPassword=...
 ```
 
 Without it, `assembleRelease` builds an unsigned APK. Contributors do not need this.
+
+With each release, update the APK name and its direct link in the README's Install section: releases are
+pre-releases, so GitHub's `releases/latest` link does not find them.
 
 ## Licence
 

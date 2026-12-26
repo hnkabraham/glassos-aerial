@@ -65,7 +65,11 @@ fun invalidateDeep(v: View) {
 /** Pre-blurred soft shapes (glows and shadows), rendered once at quarter size and drawn scaled. */
 object GlowCache {
     private const val SCALE = 4
-    private val map = HashMap<String, Bitmap>()
+    // More than any one screen draws. The pills need new ones as their width changes, so they would add up for good.
+    private val map = RecentMap<String, Bitmap>(64)
+
+    /** Lets go of them all; each is made again when it is next drawn. */
+    fun clear() { map.clear() }
 
     /**
      * [hollow]: the shape drawn over the glow is opaque (the shelf's backdrop), so the middle, which it hides

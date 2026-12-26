@@ -18,7 +18,7 @@ class Prefs(ctx: Context) {
         get() = sp.getString("fallback", DEFAULT_SCENE) ?: DEFAULT_SCENE
         set(v) { sp.edit().putString("fallback", v).apply() }
 
-    /** Top Shelf source: [HeroRepo.SRC_TMDB] (default), [HeroRepo.SRC_APPLE] or [HeroRepo.SRC_SCENES]. */
+    /** Top Shelf source: one of [HeroRepo.SOURCES], [HeroRepo.SRC_TMDB] by default. */
     var topShelf: String
         get() = sp.getString("topShelf", HeroRepo.SRC_TMDB) ?: HeroRepo.SRC_TMDB
         set(v) { sp.edit().putString("topShelf", v).apply() }
@@ -30,10 +30,14 @@ class Prefs(ctx: Context) {
 
     val effectiveTmdbKey: String get() = tmdbKey.ifEmpty { BuildConfig.TMDB_API_KEY }
 
-    /** ISO 3166 country code for the Top Shelf region (streaming availability). */
+    /** ISO 3166 country code for the Top Shelf region (streaming availability), once chosen in Settings. */
     var country: String
         get() = sp.getString("country", "") ?: ""
         set(v) { sp.edit().putString("country", v).apply() }
+
+    /** The region in use: [country], or the TV's own until one is chosen (setup does not ask). */
+    val effectiveCountry: String
+        get() = country.ifEmpty { tvCountry() }.uppercase()
 
     var replaceHome: Boolean
         get() = sp.getBoolean("replaceHome", true)
@@ -343,8 +347,20 @@ class Prefs(ctx: Context) {
         return e.commit()
     }
 
+    /** Build.FINGERPRINT of a Fire OS build that kept GlassOS out of its own ADB; setup then leads with a computer. */
+    var adbBlockedBuild: String
+        get() = sp.getString("adbBlockedBuild", "") ?: ""
+        set(v) { sp.edit().putString("adbBlockedBuild", v).apply() }
+
     companion object {
         const val DEFAULT_SCENE = "scene:desert"
+
+        /**
+         * The TV's country from its locale, else US. Only a two-letter code is a country: a locale such as es-419
+         * (Latin America) gives a UN region number, which TMDB's watch regions do not accept.
+         */
+        fun tvCountry(): String = java.util.Locale.getDefault().country
+            .takeIf { it.length == 2 && it.all { c -> c.isLetter() } }?.uppercase() ?: "US"
     }
 }
 

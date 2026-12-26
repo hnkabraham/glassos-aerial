@@ -14,6 +14,8 @@
  *
  *=================================================================
  * modified by fduncanh 2021-2023
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #ifndef RAOP_NTP_H
@@ -22,6 +24,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "logger.h"
+
+struct sockaddr_storage;
 
 typedef struct raop_ntp_s raop_ntp_t;
 
@@ -34,6 +38,10 @@ void raop_ntp_stop(raop_ntp_t *raop_ntp);
 unsigned short raop_ntp_get_port(raop_ntp_t *raop_ntp);
 
 void raop_ntp_destroy(raop_ntp_t *raop_rtp);
+
+bool raop_ntp_is_sender(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from, uint64_t *heard);
+bool raop_ntp_is_sender_address(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from);
+uint64_t raop_ntp_get_steady_time(void);
 
 uint64_t raop_ntp_timestamp_to_nano_seconds(uint64_t ntp_timestamp, bool account_for_epoch_diff);
 uint64_t raop_remote_timestamp_to_nano_seconds(raop_ntp_t *raop_ntp, uint64_t timestamp);

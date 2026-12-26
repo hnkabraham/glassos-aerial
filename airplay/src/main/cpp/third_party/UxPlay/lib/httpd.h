@@ -10,6 +10,10 @@
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  *  Lesser General Public License for more details.
+ *
+ *===================================================================
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #ifndef HTTPD_H
@@ -18,6 +22,13 @@
 #include "logger.h"
 #include "http_request.h"
 #include "http_response.h"
+#include "compat.h"
+
+/* GlassOS: a client that is gone must not end the app with a SIGPIPE; systems without this flag have SO_NOSIGPIPE,
+ * see httpd.c. The system's own definition, from compat.h, has to come first. */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 typedef struct httpd_s httpd_t;
 
@@ -39,6 +50,7 @@ struct httpd_callbacks_s {
 typedef struct httpd_callbacks_s httpd_callbacks_t;
 bool httpd_nohold(httpd_t *httpd);
 void httpd_remove_known_connections(httpd_t *httpd);
+void httpd_remove_marked_connections(httpd_t *httpd, void *except);
 void httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type);
 
 int httpd_set_connection_type (httpd_t *http, void *user_data, connection_type_t type);

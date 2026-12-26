@@ -89,6 +89,8 @@ class AppLockGuard : Service() {
     private lateinit var usm: UsageStatsManager
     private lateinit var power: PowerManager
     private var lastTs = 0L
+    /** The wait before this poll. */
+    private var pollMs = POLL_MS
     private var screenOn = true
     private var fire = false
     // The TV's screensaver package, read at most once per poll and only when an event needs it.
@@ -125,7 +127,8 @@ class AppLockGuard : Service() {
     private val poll = object : Runnable {
         override fun run() {
             try { check() } catch (e: Throwable) { }
-            handler.postDelayed(this, if (power.isInteractive) POLL_MS else IDLE_POLL_MS)
+            pollMs = if (power.isInteractive) POLL_MS else IDLE_POLL_MS
+            handler.postDelayed(this, pollMs)
         }
     }
 
@@ -170,9 +173,13 @@ class AppLockGuard : Service() {
         // The TV going to sleep locks the open app again.
         if (screenOn && !on) AppLock.session.end()
         screenOn = on
+        val unlocked = AppLock.session.at
         val now = System.currentTimeMillis()
+        // The clock can go back (the network time arrives): neither locked apps nor the end of an unlock may be missed.
+        lastTs = UsagePoll.newAfter(lastTs, now, pollMs)
+        AppLock.session.clockAt(unlocked, now, lastTs)
         saverRead = false
-        val ev = usm.queryEvents(lastTs - 300, now + 1000)
+        val ev = usm.queryEvents(lastTs - 300, now + UsagePoll.AHEAD_MS)
         val e = UsageEvents.Event()
         var cover: String? = null
         while (ev.hasNextEvent()) {

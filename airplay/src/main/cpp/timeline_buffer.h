@@ -18,6 +18,8 @@
 /*
  * lock-free SPSC ring of int16 samples (interleaved frames); positions are
  * non-wrapping 64-bit counters so empty/full are unambiguous without spare slot
+ * GlassOS: they were size_t, which wraps after 13.5 h of audio on 32-bit ARM, and the
+ * capacity is no power of two: the position in the buffer would jump there
  */
 class SpscRing {
 public:
@@ -25,16 +27,16 @@ public:
         : mCapacity(capacitySamples), mBuf(new int16_t[capacitySamples]) {}
 
     size_t available() const {  // samples readable
-        return mWrite.load(std::memory_order_acquire) - mRead.load(std::memory_order_acquire);
+        return (size_t)(mWrite.load(std::memory_order_acquire) - mRead.load(std::memory_order_acquire));
     }
 
     // producer: push up to n samples, drops what doesn't fit
     size_t write(const int16_t *src, size_t n) {
-        const size_t w = mWrite.load(std::memory_order_relaxed);
-        const size_t r = mRead.load(std::memory_order_acquire);
-        const size_t freeSpace = mCapacity - (w - r);
+        const uint64_t w = mWrite.load(std::memory_order_relaxed);
+        const uint64_t r = mRead.load(std::memory_order_acquire);
+        const size_t freeSpace = mCapacity - (size_t)(w - r);
         if (n > freeSpace) n = freeSpace;
-        const size_t wi = w % mCapacity;
+        const size_t wi = (size_t)(w % mCapacity);
         const size_t first = (n < mCapacity - wi) ? n : (mCapacity - wi);
         memcpy(&mBuf[wi], src, first * sizeof(int16_t));
         if (n > first) memcpy(&mBuf[0], src + first, (n - first) * sizeof(int16_t));
@@ -44,11 +46,11 @@ public:
 
     // consumer: pop up to n samples
     size_t read(int16_t *dst, size_t n) {
-        const size_t r = mRead.load(std::memory_order_relaxed);
-        const size_t w = mWrite.load(std::memory_order_acquire);
-        const size_t avail = w - r;
+        const uint64_t r = mRead.load(std::memory_order_relaxed);
+        const uint64_t w = mWrite.load(std::memory_order_acquire);
+        const size_t avail = (size_t)(w - r);
         if (n > avail) n = avail;
-        const size_t ri = r % mCapacity;
+        const size_t ri = (size_t)(r % mCapacity);
         const size_t first = (n < mCapacity - ri) ? n : (mCapacity - ri);
         memcpy(dst, &mBuf[ri], first * sizeof(int16_t));
         if (n > first) memcpy(dst + first, &mBuf[0], (n - first) * sizeof(int16_t));
@@ -58,9 +60,9 @@ public:
 
     // consumer: discard up to n oldest samples
     void skip(size_t n) {
-        const size_t r = mRead.load(std::memory_order_relaxed);
-        const size_t w = mWrite.load(std::memory_order_acquire);
-        const size_t avail = w - r;
+        const uint64_t r = mRead.load(std::memory_order_relaxed);
+        const uint64_t w = mWrite.load(std::memory_order_acquire);
+        const size_t avail = (size_t)(w - r);
         if (n > avail) n = avail;
         mRead.store(r + n, std::memory_order_release);
     }
@@ -68,8 +70,9 @@ public:
 private:
     const size_t mCapacity;
     std::unique_ptr<int16_t[]> mBuf;
-    std::atomic<size_t> mWrite{0};
-    std::atomic<size_t> mRead{0};
+    std::atomic<uint64_t> mWrite{0};
+    std::atomic<uint64_t> mRead{0};
+    static_assert(std::atomic<uint64_t>::is_always_lock_free, "the audio callback must not lock");
 };
 
 /*

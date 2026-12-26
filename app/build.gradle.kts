@@ -33,8 +33,8 @@ android {
         applicationId = "io.github.abhishekkaisar.glassos.aerial"
         minSdk = 22
         targetSdk = 28
-        versionCode = 10
-        versionName = "1.7.0-aerial.dev1"
+        versionCode = 11
+        versionName = "1.7.0-aerial.dev2"
         buildConfigField("String", "TMDB_API_KEY", "\"${tmdbKey.replace("\"", "")}\"")
     }
 
@@ -73,7 +73,8 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     lint {
-        abortOnError = false
+        // Errors fail the build, here and in CI; warnings are only reported.
+        abortOnError = true
         checkReleaseBuilds = false
         // Deliberate, and only this check: GlassOS Aerial is a sideloaded TV launcher, not a Google Play app, and keeps
         // targetSdk 28 so shared storage (Movies/GlassAerial clips, Documents/GlassOS-Aerial backups, Pictures) keeps

@@ -85,9 +85,11 @@ feature stays hidden.
 ```sh
 ./gradlew testDebugUnitTest assembleDebug lint     # app/build/outputs/apk/debug/app-debug.apk
 python3 tools/airplay/check_apk.py app/build/outputs/apk/debug/app-debug.apk   # native packaging (CI runs it)
+tools/airplay/hosttest/run.sh                      # receiver against hostile input, on this computer (CI runs it)
 ```
 
-CI (`.github/workflows/build.yml`) runs the same command on every pull request and must pass. `main` is protected:
+CI (`.github/workflows/build.yml`) runs the same commands on every pull request and must pass;
+lint errors fail it. `main` is protected:
 open a pull request.
 
 ## Layout
@@ -108,7 +110,8 @@ App code is in `app/src/main/java/io/github/abhishekkaisar/glassos/`; the screen
 - `Panels.kt`, `FolderModel.kt`: remote-driven scenery/folder panels and folder layout.
 - `Backup.kt`, `BackupCodec.kt`, `NightSchedule.kt`: portable settings I/O/validation and dimming schedules.
 - `ControlCenter.kt`, `SysControl.kt`: Control Center and the system actions behind it.
-- `Setup.kt`, `Grants.kt`, `AdbClient.kt`: first-run setup and the self-ADB grants.
+- `Setup.kt`, `Grants.kt`, `AdbClient.kt`, `RootShell.kt`: first-run setup and the grants, over the TV's own ADB
+  or with root on a rooted TV.
 - `HomeWatcher.kt`, `HomeOverlay.kt`, `BootReceiver.kt`: covering the stock home and starting at boot.
 - `airplay/`: screen-mirroring receiver (AirPlay protocol; in progress). `src/main/cpp/` holds the JNI bridge and
   CMake build adapted from jqssun/android-airplay-server (each file keeps its "Adapted from" header) and, under

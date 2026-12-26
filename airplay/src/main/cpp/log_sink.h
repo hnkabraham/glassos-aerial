@@ -64,8 +64,9 @@ private:
             if (mVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
             attached = true;
         }
+        // GlassOS: null when there is no memory for it, with an exception pending
         jstring s = env->NewStringUTF(buf);
-        env->CallVoidMethod(mObj, mMethod, s);
+        if (s) env->CallVoidMethod(mObj, mMethod, s);
         if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
         env->DeleteLocalRef(s);
         if (attached) mVm->DetachCurrentThread();

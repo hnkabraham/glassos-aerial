@@ -268,6 +268,7 @@ static jobject _build_txt_map(JNIEnv *env, dnssd_t *dnssd, int is_raop) {
     jmethodID mapPut = env->GetMethodID(mapClass, "put",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     jobject map = env->NewObject(mapClass, mapInit);
+    if (!map) return NULL;
 
     int count = is_raop ? android_dnssd_get_raop_txt_count(dnssd)
                         : android_dnssd_get_airplay_txt_count(dnssd);
@@ -279,8 +280,11 @@ static jobject _build_txt_map(JNIEnv *env, dnssd_t *dnssd, int is_raop) {
                                   : android_dnssd_get_airplay_txt_val(dnssd, i);
         if (key && val) {
             jstring jkey = env->NewStringUTF(key);
-            jstring jval = env->NewStringUTF(val);
-            env->CallObjectMethod(map, mapPut, jkey, jval);
+            jstring jval = jkey ? env->NewStringUTF(val) : NULL;
+            /* GlassOS: no memory: the pending exception goes to the Kotlin caller */
+            if (!jval) return NULL;
+            env->DeleteLocalRef(env->CallObjectMethod(map, mapPut, jkey, jval));
+            if (env->ExceptionCheck()) return NULL;
             env->DeleteLocalRef(jkey);
             env->DeleteLocalRef(jval);
         }

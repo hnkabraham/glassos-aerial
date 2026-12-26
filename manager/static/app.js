@@ -188,6 +188,10 @@ function render() {
   $("#scene-duration").textContent = state.scenes.length
     ? `${Math.max(1, Math.round(state.scenes.reduce((a, s) => a + s.duration, 0) / 60))} minutes · ${size(state.scenes.reduce((a, s) => a + s.bytes, 0))} on this Mac`
     : "Add your saved collection or a video";
+  if (state.build)
+    $("#update-build").textContent =
+      state.build.error ||
+      `Installs ${state.build.version} · verified first, recovery files kept`;
   $("#checked").textContent = h
     ? "Checked " + new Date(h.checked_at * 1000).toLocaleString()
     : "Check a device to see its status";

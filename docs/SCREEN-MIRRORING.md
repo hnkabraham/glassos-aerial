@@ -54,8 +54,11 @@ The tile is never Apple's AirPlay symbol; it is GlassOS's own: a TV showing a ph
 - **TV name**: the name iPhone, iPad and Mac list. Edit it with the on-screen keyboard; leave it empty to use the TV's
   own device name. At most 63 bytes.
 - **Require PIN**: each sender must type a 4-digit code that the TV shows. The code appears on the TV only, never in
-  logs, notifications, backups or the Mac manager. Senders pair again after each restart of the receiver, so they may
-  ask for the code again. After a wrong code the next try waits longer each time (1, 2, 4 … up to 60 seconds), and
+  logs, notifications, backups or the Mac manager. Until a sender has given it, the receiver answers only what pairing
+  needs, and it cannot interrupt a sender that is connected. The receiver remembers the 16 senders that paired last,
+  until it restarts; then they pair again, so they may ask for the code again. If another
+  device is mirroring, the code shows in the corner of its picture; Back closes it, and it goes by itself after 3
+  minutes. After a wrong code the next try waits longer each time (1, 2, 4 … up to 60 seconds), and
   after three wrong codes the TV shows a new one.
 - **Resolution**: **1080p** (the default), **720p** (try it if mirroring stutters) or **Auto** (the TV's own size,
   never more than 1080p).
@@ -91,6 +94,9 @@ While Mirroring is on, the TV announces itself over Bonjour (mDNS) and listens o
 if 7000 is taken, for example by another receiver app) and a few UDP ports. Anyone on the same network can mirror to
 it unless **Require PIN** is on. Turn Mirroring off when you do not use it. Require PIN keeps casual use out on a
 shared network, but it is a 4-digit code: on a network you do not trust, keep Mirroring off.
+Requests that are malformed, too large or never finished are refused or time out after 10 seconds.
+`tools/airplay/hosttest/` sends the receiver's library more than a hundred of them, and normal sessions, on every
+pull request.
 The pairing identity (`airplay.pem`) and a fallback device address stay in GlassOS's private storage.
 
 ## Backups and GlassOS Manager

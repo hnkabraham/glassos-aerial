@@ -6,8 +6,8 @@ import java.net.URLEncoder
 
 /**
  * Top Shelf titles from TMDB: trending films and series, with titles from the streaming services installed on
- * this TV mixed in first (TMDB watch providers for the country chosen in setup). Each title gets a wide,
- * text-free backdrop, its English title logo when TMDB has one, and the installed app OK should open.
+ * this TV mixed in first (TMDB watch providers for the TV's country, or the one chosen in Settings). Each title
+ * gets a wide, text-free backdrop, its English title logo when TMDB has one, and the installed app OK should open.
  *
  * This product uses the TMDB API but is not endorsed or certified by TMDB.
  */
@@ -45,25 +45,29 @@ object Tmdb {
 
     private class Ref(val type: String, val id: Long, val title: String, val backdrop: String, val providerPkg: String?)
 
-    /** Fetches the current titles. Empty without a key or a network. Call off the UI thread. */
-    fun fetch(ctx: Context): List<HeroRepo.Item> {
+    /**
+     * Fetches the current titles. Empty without a key or a network. Call off the UI thread. [trending] ("day" or
+     * "week") takes TMDB's trending list of that window alone; without it the installed services' titles come first.
+     * Either way OK opens a title in an installed service that streams it here.
+     */
+    fun fetch(ctx: Context, trending: String? = null): List<HeroRepo.Item> {
         val prefs = Prefs(ctx)
         val key = prefs.effectiveTmdbKey
         if (key.isEmpty()) return emptyList()
-        val region = prefs.country.ifEmpty { java.util.Locale.getDefault().country }.ifEmpty { "US" }.uppercase()
+        val region = prefs.effectiveCountry
         val services = installed(ctx)
         val byId = HashMap<Int, Pair<Provider, String>>()
         services.forEach { s -> s.first.ids.forEach { byId[it] = s } }
 
         // Lists: titles on the installed services (series and films), then trending, mixed in turn.
         val lists = ArrayList<List<Ref>>()
-        if (services.isNotEmpty()) {
+        if (trending == null && services.isNotEmpty()) {
             val ids = services.flatMap { it.first.ids }.joinToString("|")
             for (type in listOf("tv", "movie")) {
                 lists.add(refs(get(key, "/discover/$type?watch_region=$region&with_watch_providers=${enc(ids)}&with_watch_monetization_types=flatrate&sort_by=popularity.desc&include_adult=false"), type))
             }
         }
-        lists.add(refs(get(key, "/trending/all/week"), null))
+        lists.add(refs(get(key, "/trending/all/${trending ?: "week"}"), null))
         val picked = ArrayList<Ref>()
         val seen = HashSet<String>()
         var i = 0

@@ -63,6 +63,41 @@ class DmapParserTest {
         assertEquals(mapOf<String, Any>("minm" to "Kept"), DmapParser.parse(good + byteArrayOf(1, 2, 3)))
     }
 
+    private fun nested(levels: Int): ByteArray {
+        var data = text("minm", "Deep")
+        repeat(levels) { data = item("mlit", data) }
+        return data
+    }
+
+    @Test fun nestingIsReadToTheLimitAndNoFurther() {
+        // The outermost items are level 1, so this many containers still hold a readable title.
+        val deepest = nested(DmapParser.MAX_DEPTH - 1)
+        assertEquals("Deep", TrackInfo.fromDmap(DmapParser.parse(deepest)).title)
+        assertEquals("", TrackInfo.fromDmap(DmapParser.parse(nested(DmapParser.MAX_DEPTH))).title)
+        // What follows a container that is too deep is still read.
+        assertEquals("Kept", DmapParser.parse(join(nested(50), text("asar", "Kept")))["asar"])
+    }
+
+    @Test fun nestingWithoutEndDoesNotOverflowTheStack() {
+        // 20000 containers, each holding the next: 160 kB from the network.
+        val levels = 20_000
+        val b = ByteBuffer.allocate(levels * 8)
+        for (i in 0 until levels) b.put("mlit".toByteArray(Charsets.US_ASCII)).putInt((levels - 1 - i) * 8)
+        assertEquals(TrackInfo(), TrackInfo.fromDmap(DmapParser.parse(b.array())))
+    }
+
+    @Test fun aLengthPastTheEndInsideAContainerKeepsWhatCameBefore() {
+        val bad = "asar".toByteArray(Charsets.US_ASCII) + ByteBuffer.allocate(4).putInt(Int.MAX_VALUE).array() + byteArrayOf(1)
+        val m = DmapParser.parse(join(item("mlit", text("minm", "Kept") + bad), text("asal", "After")))
+        assertEquals(TrackInfo(title = "Kept", album = "After"), TrackInfo.fromDmap(m))
+    }
+
+    @Test fun veryLongTextsAreCut() {
+        val t = TrackInfo.fromDmap(DmapParser.parse(join(text("minm", "x".repeat(100_000)), text("asar", "Band"))))
+        assertEquals("x".repeat(TrackInfo.MAX_TEXT), t.title)
+        assertEquals("Band", t.artist)
+    }
+
     @Test fun emptyInput() {
         assertTrue(DmapParser.parse(ByteArray(0)).isEmpty())
         assertEquals(TrackInfo(), TrackInfo.fromDmap(emptyMap()))

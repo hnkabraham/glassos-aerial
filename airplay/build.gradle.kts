@@ -57,8 +57,8 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     lint {
-        // Mirrors :app, so ported code cannot break CI; the report is in airplay/build/reports/.
-        abortOnError = false
+        // Mirrors :app: errors fail the build, warnings are only reported (airplay/build/reports/).
+        abortOnError = true
         checkReleaseBuilds = false
     }
 }

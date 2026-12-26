@@ -83,6 +83,8 @@ struct raop_s {
     /* GlassOS: wrong pair-setup-pin codes in this run, and when the next attempt may start (CLOCK_MONOTONIC ns) */
     unsigned int pin_failures;
     uint64_t pin_retry_ns;
+    /* GlassOS: counts the codes that replaced this run's fixed PIN, so that a pairing begun with an older one ends */
+    unsigned int pin_renewals;
   
      /* public key as string */
     char pk_str[2*ED25519_KEY_SIZE + 1];
@@ -126,8 +128,16 @@ struct raop_conn_s {
     char *client_session_id;
     bool authenticated;
     bool have_active_remote;
+    bool counted;    /* GlassOS: conn_init was called for it, see count_as_sender */
     /* GlassOS: how far pair-setup-pin got on this connection: 0 not started, 1 user created, 2 proof accepted */
     unsigned char pin_step;
+    /* GlassOS: raop->pin_renewals when pair-setup-pin began here */
+    unsigned int pin_renewals;
+    /* GlassOS: with use_pin, whether this sender is paired: it gave the PIN on this connection, or pair-verify proved
+     * that it holds the key of a registered client. Once true it stays true. */
+    bool authorized;
+    /* GlassOS: whether the key sent in step 1 of the current pair-verify is a registered one */
+    bool verify_registered;
 };
 typedef struct raop_conn_s raop_conn_t;
 
@@ -169,11 +179,17 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     logger_log(raop->logger, LOGGER_INFO, "Remote: %s", ip_address);
 
     conn->local = (unsigned char *) malloc(locallen);
-    assert(conn->local);
-    memcpy(conn->local, local, locallen);
-
     conn->remote = (unsigned char *) malloc(remotelen);
-    assert(conn->remote);
+    if (!local || !remote || !conn->local || !conn->remote) {
+        /* GlassOS: httpd then closes the socket */
+        free(conn->local);
+        free(conn->remote);
+        pairing_session_destroy(conn->session);
+        fairplay_destroy(conn->fairplay);
+        free(conn);
+        return NULL;
+    }
+    memcpy(conn->local, local, locallen);
     memcpy(conn->remote, remote, remotelen);
 
     conn->zone_id = zone_id;
@@ -187,12 +203,56 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     conn->authenticated = false;
 
     conn->have_active_remote = false;
-    
-    if (raop->callbacks.conn_init) {
-        raop->callbacks.conn_init(raop->callbacks.cls);
-    }
 
     return conn;
+}
+
+/* GlassOS: conn_init tells the app that a sender is there. It was called for every connection, so one that only asked
+ * for /info, or never gave the PIN, kept the app from seeing that the last sender had left. Now it is called once the
+ * connection has a type, which takes the PIN if there is one. */
+static void
+count_as_sender(raop_conn_t *conn) {
+    raop_t *raop = conn->raop;
+    if (!conn->counted) {
+        conn->counted = true;
+        if (raop->callbacks.conn_init) {
+            raop->callbacks.conn_init(raop->callbacks.cls);
+        }
+    }
+}
+
+/* GlassOS: logs a binary plist as text, without its data; this was in two places, and took for granted that the plist
+ * can be read */
+static void
+log_plist(raop_t *raop, const char *data, int datalen) {
+    plist_t root_node = NULL;
+    char *plist_xml = NULL;
+    uint32_t plist_len = 0;
+    plist_from_bin(data, datalen, &root_node);
+    plist_to_xml(root_node, &plist_xml, &plist_len);
+    char *stripped_xml = utils_strip_data_from_plist_xml(plist_xml);
+    logger_log(raop->logger, LOGGER_DEBUG, "%s",
+               (stripped_xml ? stripped_xml : plist_xml ? plist_xml : "(a plist that cannot be read)"));
+    free(stripped_xml);
+    plist_mem_free(plist_xml);
+    plist_free(root_node);
+}
+
+/* GlassOS: what a sender may ask for before it is paired, when the receiver requires the PIN */
+static bool
+request_needs_no_pin(const char *method, const char *url, const char *protocol) {
+    if (strcmp(protocol, "RTSP/1.0")) {
+        return false;
+    }
+    if (!strcmp(method, "OPTIONS")) {
+        return true;
+    }
+    if (!strcmp(method, "GET")) {
+        return strstr(url, "/info") != NULL;
+    }
+    return !strcmp(method, "POST") &&
+        (!strcmp(url, "/pair-pin-start") || !strcmp(url, "/pair-setup-pin") || !strcmp(url, "/pair-setup") ||
+         !strcmp(url, "/pair-verify") || !strcmp(url, "/feedback"));
 }
 
 static void
@@ -224,9 +284,34 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     const char *method = http_request_get_method(request);
     const char *url = http_request_get_url(request);
     const char *protocol = http_request_get_protocol(request);
+    char *cseq = NULL;
+    char cseq_buf[11] = {0};
+
+    /* GlassOS: every request gets a response, and every way out of here goes through "finish": a response that is not
+     * finished cannot be sent */
+    *response = http_response_create();
+    if (!*response) {
+        return;
+    }
 
     if (!method  || !url || !protocol) {
-        return;
+        http_response_init(*response, "RTSP/1.0", 400, "Bad Request");
+        http_response_set_disconnect(*response, 1);
+        goto finish;
+    }
+
+    /* handle CSeq header carefully, as it will be included in response: value should be non-negative int */
+    const char *cseq_req = http_request_get_header(request, "CSeq");
+    if (cseq_req) {
+        int cseq_val = parse_int(cseq_req);
+        if (cseq_val < 0) {
+            logger_log(raop->logger, LOGGER_ERR, "rejecting request with invalid CSeq value %s", cseq_req);
+            http_response_init(*response, protocol, 400, "Bad Request");
+            http_response_set_disconnect(*response, 1);
+            goto finish;   //CSeq header field had invalid value
+        }
+        snprintf(cseq_buf, sizeof(cseq_buf), "%u", (unsigned int) cseq_val);
+        cseq = cseq_buf;
     }
 
 #define MAX_HDR_FIELDS 20
@@ -240,41 +325,41 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         logger_log(raop->logger, LOGGER_ERR, "rejecting request with overlong headers: %d fields,"
                    "max field_name length %d, max field value length %d",
                    num_fields, (int) max_field_len, (int) max_value_len);
-        *response = http_response_create();
         http_response_init(*response, protocol, 431, "Request Header Fields Too Large");
-        return;
-    }
-
-    /* handle CSeq header carefully, as it will be included in response: value should be non-negative int */
-    char *cseq = NULL;
-    char cseq_buf[11] = {0};
-    const char *cseq_req = http_request_get_header(request, "CSeq");
-    if (cseq_req) {
-        int cseq_val = parse_int(cseq_req);
-        if (cseq_val < 0) {
-            logger_log(raop->logger, LOGGER_ERR, "rejecting request with invalid CSeq value %s", cseq_req);
-            return;   //CSeq header field had invalid value
-        }
-        snprintf(cseq_buf, sizeof(cseq_buf), "%u", (unsigned int) cseq_val);
-        cseq = cseq_buf;
+        goto finish;
     }
 
     /* ¨identify if request is a response to a BLE beacon */    
     bool ble = false;
-    if (!strcmp(protocol,"RTSP/1.0") && !cseq  && (strstr(url, "txtAirPlay") || strstr(url, "txtRAOP") )) {
+    if (!strcmp(protocol,"RTSP/1.0") && !strcmp(method, "GET") && !cseq && strstr(url, "/info") &&
+        (strstr(url, "txtAirPlay") || strstr(url, "txtRAOP") )) {
         logger_log(raop->logger, LOGGER_INFO, "response to Bluetooth LE beacon advertisement received)");
         ble = true;
     }
 
  /* this rejects messages from _airplay._tcp for video streaming protocol unless bool raop->hls_support is true*/   
-    if (!cseq && !raop->hls_support && !ble) {
-        logger_log(raop->logger, LOGGER_INFO, "ignoring AirPlay video streaming request (use option -hls to activate HLS support)");
-        return;
+    /* GlassOS: all of them: HTTP/1.1 with a CSeq passed as RTSP here, and reached the video handlers. They get an
+     * answer now, before anything else is done with them. */
+    if (!raop->hls_support && !ble && (!cseq || strcmp(protocol, "RTSP/1.0"))) {
+        logger_log(raop->logger, LOGGER_INFO, "refusing AirPlay video streaming request (use option -hls to activate HLS support)");
+        http_response_init(*response, protocol[0] ? protocol : "RTSP/1.0", 501, "Not Implemented");
+        http_response_set_disconnect(*response, 1);
+        goto finish;
     }
 
     const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
     const char *host = http_request_get_header(request, "Host");
     hls_request =  (host && !cseq && !client_session_id);
+
+    /* GlassOS: with a PIN, a sender that is not paired yet gets no further than pairing, and has no effect on the
+     * others: its connection stays unclassified, so it neither counts as a client nor takes over from one. The first
+     * request after pairing does both. */
+    bool authorized = (!raop->use_pin || conn->authorized);
+    if (!authorized && !request_needs_no_pin(method, url, protocol)) {
+        logger_log(raop->logger, LOGGER_ERR, "rejecting %s %s: this client has not given the PIN", method, url);
+        http_response_init(*response, protocol, 470, "Client Authentication Failure");
+        goto finish;
+    }
 
     if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
         if (cseq || ble) {
@@ -282,28 +367,39 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 char ipaddr[40] = { '\0' };
                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
                 if (httpd_nohold(raop->httpd) && !ble) {
-                    logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
-                    httpd_remove_known_connections(raop->httpd);
-                    if (raop->callbacks.video_reset) {
-                        raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
+                    if (authorized) {
+                        logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);
+                        httpd_remove_known_connections(raop->httpd);
+                        httpd_remove_marked_connections(raop->httpd, ptr);
+                        if (raop->callbacks.video_reset) {
+                            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
+                        }
                     }
                 } else {
                     logger_log(raop->logger, LOGGER_WARNING, "rejecting new connection request from %s", ipaddr);
-                    *response = http_response_create();
                     http_response_init(*response, protocol, 409, "Conflict: Server is connected to another client");
                     goto finish;
                 }
             }
-            logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
-            httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
-            conn->connection_type = CONNECTION_TYPE_RAOP;
+            if (authorized) {
+                logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
+                httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
+                conn->connection_type = CONNECTION_TYPE_RAOP;
+                count_as_sender(conn);
+            }
+        } else if (!authorized) {
+            /* GlassOS: a request that needs no PIN: left unclassified */
         } else if (client_session_id) {
             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type AirPlay", ptr);            
+            conn->client_session_id = (char *) calloc(strlen(client_session_id) + 1, sizeof(char));
+            if (!conn->client_session_id) {
+                http_response_init(*response, protocol, 500, "Internal Server Error");
+                goto finish;
+            }
+            memcpy(conn->client_session_id, client_session_id, strlen(client_session_id));
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
             conn->connection_type = CONNECTION_TYPE_AIRPLAY;
-            conn->client_session_id = (char *) calloc(strlen(client_session_id) + 1, sizeof(char));
-            assert(conn->client_session_id);
-            memcpy(conn->client_session_id, client_session_id, strlen(client_session_id));
+            count_as_sender(conn);
             /* airplay video has been requested: shut down any running RAOP udp services */
             raop_conn_t *raop_conn = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
             if (raop_conn) {
@@ -322,7 +418,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                 }
 
                 raop_ntp_t *raop_ntp = raop_conn->raop_ntp;
-                if (raop_rtp) {
+                if (raop_ntp) {
                     logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping NTP time"
                                " service on RAOP connection %p", raop_conn);
                     raop_ntp_stop(raop_ntp);
@@ -332,13 +428,13 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type HLS", ptr);            
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_HLS);
             conn->connection_type = CONNECTION_TYPE_HLS;
+            count_as_sender(conn);
         } else {
             logger_log(raop->logger, LOGGER_WARNING, "connection from unknown connection type");
         }	  
     }
 
     /* this response code and message  will be modified by the handler if necessary */
-    *response = http_response_create();
     http_response_init(*response, protocol, 200, "OK");
 
     /* is this really necessary? or is it obsolete? (added for all RTSP requests EXCEPT "RECORD") */
@@ -346,7 +442,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
 	    http_response_add_header(*response, "Audio-Jack-Status", "connected; type=digital");
     }
 
-    if (!conn->have_active_remote) {
+    if (authorized && !conn->have_active_remote) {
         const char *active_remote = http_request_get_header(request, "Active-Remote");
         if (active_remote) {
             conn->have_active_remote = true;
@@ -373,28 +469,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             if (request_datalen > 0) {
                 /* logger has a buffer limit of 4096 */
                 if (data_is_plist) {
-                    plist_t req_root_node = NULL;
-                    plist_from_bin(request_data, request_datalen, &req_root_node);
-                    char * plist_xml = NULL;
-                    char * stripped_xml = NULL;
-                    uint32_t plist_len = 0;
-                    plist_to_xml(req_root_node, &plist_xml, &plist_len);
-                    stripped_xml = utils_strip_data_from_plist_xml(plist_xml);
-                    logger_log(raop->logger, LOGGER_DEBUG, "%s", (stripped_xml ? stripped_xml : plist_xml));
-                    if (stripped_xml) {
-                        free(stripped_xml);
-                    }
-                    if (plist_xml) {
-                        plist_mem_free(plist_xml);
-                    }
-                    plist_free(req_root_node);
+                    log_plist(raop, request_data, request_datalen);
                 } else if (data_is_text) {
                     char *data_str = utils_data_to_text((char *) request_data, request_datalen);
-                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);                    
+                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
                     free(data_str);
                 } else {
                     char *data_str =  utils_data_to_string((unsigned char *) request_data, request_datalen, 16);
-                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);
+                    logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
                     free(data_str);
                 }
             }
@@ -404,8 +486,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         free(header_str);
     }
     
-    if (client_session_id) {
-        assert(!strcmp(client_session_id, conn->client_session_id));
+    /* GlassOS: only a video connection has a session id to compare; a mirroring one may send the header too */
+    if (client_session_id && conn->client_session_id && strcmp(client_session_id, conn->client_session_id)) {
+        logger_log(raop->logger, LOGGER_ERR, "rejecting request with another X-Apple-Session-ID");
+        http_response_init(*response, protocol, 400, "Bad Request");
+        goto finish;
     }
 
     logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
@@ -506,43 +591,31 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     } else {
         len -= 2;
     }
-    header_str =  utils_data_to_text(data, len);
-    bool data_is_plist = (strstr(header_str,"apple-binary-plist") != NULL);
-    bool data_is_text = (strstr(header_str,"text/") != NULL ||
-                         strstr(header_str, "x-mpegURL") != NULL);
+    char *res_header_str = utils_data_to_text(data, len);
+    bool data_is_plist = (res_header_str && strstr(res_header_str,"apple-binary-plist") != NULL);
+    bool data_is_text = (res_header_str && (strstr(res_header_str,"text/") != NULL ||
+                         strstr(res_header_str, "x-mpegURL") != NULL));
 
-    if (!logger_debug) {
-        char *ptr = strchr(header_str, '\n');
-        *(++ptr) = '\0';
+    if (!logger_debug && res_header_str) {
+        char *ptr = strchr(res_header_str, '\n');
+        if (ptr) {
+            *(++ptr) = '\0';
+        }
     }
-    logger_log(raop->logger, LOGGER_DEBUG, "%s", header_str);
-    free(header_str);
+    logger_log(raop->logger, LOGGER_DEBUG, "%s", res_header_str ? res_header_str : "");
+    free(res_header_str);
     if (response_data) {
         if (response_datalen > 0 && logger_debug) {
             /* logger has a buffer limit of 4096 */
             if (data_is_plist) {
-                plist_t res_root_node = NULL;
-                plist_from_bin(response_data, response_datalen, &res_root_node);
-                char * plist_xml = NULL;
-                char * stripped_xml = NULL;
-                uint32_t plist_len;
-                plist_to_xml(res_root_node, &plist_xml, &plist_len);
-                stripped_xml = utils_strip_data_from_plist_xml(plist_xml);
-                logger_log(raop->logger, LOGGER_DEBUG, "%s", (stripped_xml ? stripped_xml : plist_xml));
-                if (stripped_xml) {
-                    free(stripped_xml);
-                }
-                if (plist_xml) {
-                    plist_mem_free(plist_xml);
-                }
-                plist_free(res_root_node);
+                log_plist(raop, response_data, response_datalen);
             } else if (data_is_text) {
                 char *data_str = utils_data_to_text((char*) response_data, response_datalen);
-                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);                    
+                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
                 free(data_str);
             } else {
                 char *data_str = utils_data_to_string((unsigned char *) response_data, response_datalen, 16);
-                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str);
+                logger_log(raop->logger, LOGGER_DEBUG, "%s", data_str ? data_str : "");
                 free(data_str);
             }
         }
@@ -565,21 +638,12 @@ conn_destroy(void *ptr) {
         }
     }
 
-    if (raop->callbacks.conn_destroy) {
+    if (conn->counted && raop->callbacks.conn_destroy) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
     }
 
-    if (conn->raop_rtp) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_destroy(conn->raop_rtp);
-    }
-    if (conn->raop_rtp_mirror) {
-        /* This is done in case TEARDOWN was not called */
-        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
-    }
-    if (conn->raop_ntp) {
-        raop_ntp_destroy(conn->raop_ntp);
-    }
+    /* This is done in case TEARDOWN was not called */
+    raop_conn_destroy_session(conn);
 
     if (raop->callbacks.video_flush) {
         raop->callbacks.video_flush(raop->callbacks.cls);
@@ -619,6 +683,10 @@ raop_init(raop_callbacks_t *callbacks) {
 
     /* Initialize the logger */
     raop->logger = logger_init();
+    if (!raop->logger) {
+        free(raop);
+        return NULL;
+    }
 
     /* Copy callbacks structure */
     memcpy(&raop->callbacks, callbacks, sizeof(raop_callbacks_t));
@@ -680,9 +748,15 @@ raop_init2(raop_t *raop, int nohold, const char *device_id, const char *keyfile)
     strncpy(raop->pk_str, PK, 2*ED25519_KEY_SIZE);
 #else
     unsigned char public_key[ED25519_KEY_SIZE] = { '\0' };
-    pairing_get_public_key(pairing, public_key);
+    if (pairing_get_public_key(pairing, public_key) < 0) {
+        logger_log(raop->logger, LOGGER_ERR, "failed to read the public key for pairing");
+        pairing_destroy(pairing);
+        return -1;
+    }
     char *pk_str = utils_hex_to_string(public_key, ED25519_KEY_SIZE);
-    strncpy(raop->pk_str, (const char *) pk_str, 2*ED25519_KEY_SIZE);
+    if (pk_str) {
+        strncpy(raop->pk_str, (const char *) pk_str, 2*ED25519_KEY_SIZE);
+    }
     free(pk_str);
 #endif
     if (new_key) {
@@ -713,8 +787,9 @@ raop_init2(raop_t *raop, int nohold, const char *device_id, const char *keyfile)
 void
 raop_destroy(raop_t *raop) {
     if (raop) {
-        raop_destroy_airplay_video(raop, -1);
+        /* GlassOS: stopped first: until then its thread may use a video */
         raop_stop_httpd(raop);
+        raop_destroy_airplay_video(raop, -1);
         pairing_destroy(raop->pairing);
         httpd_destroy(raop->httpd);
         logger_destroy(raop->logger);
@@ -844,7 +919,9 @@ raop_set_lang(raop_t *raop, const char *lang) {
     }
     if (lang && strlen(lang)) {
         raop->lang = (char *) calloc(strlen(lang) + 1, sizeof(char));
-        memcpy(raop->lang, lang, strlen(lang));
+        if (raop->lang) {
+            memcpy(raop->lang, lang, strlen(lang));
+        }
     }
 }
 
@@ -895,7 +972,9 @@ void raop_destroy_airplay_video(raop_t *raop, int id) {
 
 void raop_handle_eos(raop_t *raop) {
     int id = raop->current_video;
-    assert (id >= 0);
+    if (id < 0) {
+        return;
+    }
     raop_destroy_airplay_video(raop, id);
     raop->current_video = -1;
     raop->video_play_conn = NULL;

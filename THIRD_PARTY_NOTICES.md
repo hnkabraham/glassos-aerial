@@ -37,7 +37,7 @@ build outputs, signing or device keys, bug reports or `local.properties`.
 | Component | Version used | Licence (SPDX) | In the APK as |
 |---|---|---|---|
 | android-airplay-server (jqssun and contributors) | v0.0.36, `a46cca0` (2026-10-19) | GPL-3.0-only | JNI bridge and native audio engine in `libairplay_native.so`; Kotlin JNI bridge classes and receiver (service, renderers, discovery, audio helpers) |
-| UxPlay `lib/` (FDH2/UxPlay) | `df67c21` (2026-09-04, 1.73.7 preparation) + patches 0001–0012 | LGPL-2.1-or-later (most files), GPL-3.0-or-later (`crypto.c/.h`), MIT (`srp.c/.h`) | `libairplay_native.so` |
+| UxPlay `lib/` (FDH2/UxPlay) | `df67c21` (2026-09-04, 1.73.7 preparation) + patches 0001–0020 | LGPL-2.1-or-later (most files), GPL-3.0-or-later (`crypto.c/.h`), MIT (`srp.c/.h`) | `libairplay_native.so` |
 | playfair (EstebanKubata) | as vendored in UxPlay `lib/playfair/` | GPL-3.0 | `libairplay_native.so` |
 | llhttp (Fedor Indutny) | 9.3.0, as vendored in UxPlay `lib/llhttp/` | MIT | `libairplay_native.so` |
 | libplist (libimobiledevice) | `f41b1ea` (2026-03-30; 2.7.0 + 55 commits) | LGPL-2.1-or-later; `jsmn` and `time64` are MIT | `libairplay_native.so` |
@@ -103,6 +103,14 @@ result:
 | 0010-modification-notices | adds a "modified by" line to each file above | GlassOS Aerial, 2026-10-25 |
 | 0011-limit-pin-guessing | `raop.c`, `raop_handlers.h` (pair-setup-pin: a growing wait after each wrong code, a new code after three, steps in order) | GlassOS Aerial, 2026-10-26 |
 | 0012-reject-invalid-srp-key | `pairing.c` (pair-setup-pin: a client key the SRP verifier refuses is a failed proof, not a NULL dereference; adds the file's "modified by" line) | GlassOS Aerial, 2026-10-26 |
+| 0013-pin-required | `pairing.c/.h`, `raop.c`, `raop_handlers.h`, `srp.c` (with a PIN, a connection that has not paired can do nothing but pair) | GlassOS Aerial, 2026-12-25 |
+| 0014-requests-and-handlers | `airplay_video.c`, `crypto.c/.h`, `fairplay_playfair.c`, `fcup_request.h`, `http_handlers.h`, `http_request.c`, `http_response.c`, `httpd.c`, `pairing.c/.h`, `raop.c`, `raop_handlers.h`, `srp.c`, `utils.c` (size limits, checked input and memory, no exit or assert on what a sender sends) | GlassOS Aerial, 2026-12-25 |
+| 0015-connections-and-stopping | `fcup_request.h`, `http_request.c`, `httpd.c/.h`, `raop.c` (sockets that never block, time limits, a prompt stop) | GlassOS Aerial, 2026-12-25 |
+| 0016-bound-mirror-stream-input | `mirror_buffer.c`, `raop_rtp_mirror.c` (every length in the video stream is checked) | GlassOS Aerial, 2026-12-25 |
+| 0017-stream-thread-start-and-stop | `raop_ntp.c`, `raop_rtp.c`, `raop_rtp_mirror.c` | GlassOS Aerial, 2026-12-25 |
+| 0018-check-audio-and-clock-packets | `byteutils.c`, `raop_buffer.c/.h`, `raop_ntp.c/.h`, `raop_rtp.c` | GlassOS Aerial, 2026-12-25 |
+| 0019-limit-streams-per-setup | `raop_handlers.h` | GlassOS Aerial, 2026-12-25 |
+| 0020-streams-belong-to-their-sender | `httpd.c/.h`, `mirror_buffer.c`, `raop.c`, `raop_ntp.c/.h`, `raop_rtp_mirror.c` | GlassOS Aerial, 2026-12-25 |
 
 ### playfair
 

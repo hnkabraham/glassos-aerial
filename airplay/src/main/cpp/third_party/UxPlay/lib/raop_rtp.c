@@ -13,6 +13,8 @@
  *  
  *=================================================================
  * modified by fduncanh 2021-2023
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include <stdlib.h>
@@ -169,6 +171,7 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, raop_ntp_t *ntp, co
         return NULL;
     }
     if (raop_rtp_parse_remote(raop_rtp, remote, remotelen) < 0) {
+        raop_buffer_destroy(raop_rtp->buffer);
         free(raop_rtp);
         return NULL;
     }
@@ -176,6 +179,8 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, raop_ntp_t *ntp, co
     raop_rtp->running = 0;
     raop_rtp->joined = 1;
     raop_rtp->flush = NO_FLUSH;
+    raop_rtp->csock = -1;
+    raop_rtp->dsock = -1;
 
     MUTEX_CREATE(raop_rtp->run_mutex);
     return raop_rtp;
@@ -342,11 +347,9 @@ raop_rtp_process_events(raop_rtp_t *raop_rtp, void *cb_data)
         if (raop_rtp->callbacks.audio_remote_control_id) {
             raop_rtp->callbacks.audio_remote_control_id(raop_rtp->callbacks.cls, dacp_id, active_remote_header);
         }
-        free(dacp_id);
-        free(active_remote_header);
-        dacp_id = NULL;
-        active_remote_header = NULL;
     }
+    free(dacp_id);
+    free(active_remote_header);
 
     if (progress_changed) {
         if (raop_rtp->callbacks.audio_set_progress) {
@@ -360,16 +363,17 @@ static uint64_t rtp_time_to_client_ntp(raop_rtp_t *raop_rtp,  uint32_t rtp32) {
     if (!raop_rtp->initial_sync) {
         return 0;
     }
-    int32_t rtp_change;
+    /* GlassOS: as a double, which also holds the 2^31 that is furthest back, and up to what a uint64_t holds */
+    double rtp_change;
     rtp32 -= raop_rtp->rtp_sync;
     if (rtp32 <= INT32_MAX) {
-        rtp_change = (int32_t) rtp32;
+        rtp_change = (double) rtp32;
     } else {
-        rtp_change = -(int32_t) (-rtp32);
+        rtp_change = -(double) (-rtp32);
     }
-    double incr = raop_rtp->rtp_clock_rate * (double) rtp_change;
+    double incr = raop_rtp->rtp_clock_rate * rtp_change;
     incr += (double) raop_rtp->client_ntp_sync;
-    if (incr < 0.0) {
+    if (incr < 0.0 || incr >= (double) UINT64_MAX) {
         return 0;
     } else {
         return (uint64_t) incr;
@@ -380,11 +384,12 @@ static THREAD_RETVAL
 raop_rtp_thread_udp(void *arg)
 {
     raop_rtp_t *raop_rtp = arg;
-    unsigned char packet[RAOP_PACKET_LEN];
-    unsigned int packetlen = 0;
+    unsigned char packet[RAOP_PACKET_LEN] = {0};
+    int packetlen = 0;    /* GlassOS: signed: recvfrom returns -1 for an error */
     struct sockaddr_storage saddr;
     socklen_t saddrlen = 0;
     bool got_remote_control_saddr = false;
+    uint64_t control_heard = 0, data_heard = 0;    /* GlassOS: for raop_ntp_is_sender */
     uint64_t video_arrival_offset = 0;
 
     /* initial audio stream has no data */    
@@ -441,25 +446,26 @@ raop_rtp_thread_udp(void *arg)
             continue;
         } else if (ret == -1) {
             int sock_err = SOCKET_GET_ERROR();
+            if (sock_err == SOCKET_ERRORNAME(EINTR)) continue;
             logger_log(raop_rtp->logger, LOGGER_ERR,
                        "raop_rtp error in select %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
             break;
         }
 
         if (FD_ISSET(raop_rtp->csock, &rfds)) {
-            if (got_remote_control_saddr== false) {
-                saddrlen = sizeof(saddr);
-                packetlen = recvfrom(raop_rtp->csock, (char *)packet, sizeof(packet), 0,
-                                     (struct sockaddr *)&saddr, &saddrlen);
-                if (packetlen > 0) {
-                    memcpy(&raop_rtp->control_saddr, &saddr, saddrlen);
-                    raop_rtp->control_saddr_len = saddrlen;
-                    got_remote_control_saddr = true;
-                }
-            } else {
-                packetlen = recvfrom(raop_rtp->csock, (char *)packet, sizeof(packet), 0, NULL, NULL);
+            saddrlen = sizeof(saddr);
+            packetlen = recvfrom(raop_rtp->csock, (char *)packet, sizeof(packet), 0,
+                                 (struct sockaddr *)&saddr, &saddrlen);
+            if (packetlen < 0 || !raop_ntp_is_sender(raop_rtp->ntp, &saddr, &control_heard)) {
+                packetlen = 0;    /* GlassOS: go on as if it had been empty */
             }
-            int type_c = packet[1] & ~0x80;
+            if (packetlen > 0 && !got_remote_control_saddr) {
+                memcpy(&raop_rtp->control_saddr, &saddr, saddrlen);
+                raop_rtp->control_saddr_len = saddrlen;
+                /* GlassOS: should another device's packet be the first, the sender's takes its place */
+                got_remote_control_saddr = (control_heard != 0);
+            }
+            int type_c = (packetlen >= 2 ? packet[1] & ~0x80 : 0);
             logger_log(raop_rtp->logger, LOGGER_DEBUG, "\nraop_rtp type_c 0x%02x, packetlen = %d", type_c, packetlen);
 
             if (type_c == 0x56 && packetlen >= 8) {
@@ -469,8 +475,7 @@ raop_rtp_thread_udp(void *arg)
                 unsigned short seqnum = byteutils_get_short_be(resent_packet, 2);
                 if (resent_packetlen >= 12) {
                     logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp resent audio packet: seqnum=%u", seqnum);
-                    int result = raop_buffer_enqueue(raop_rtp->buffer, resent_packet, resent_packetlen, 1);
-                    assert(result >= 0);
+                    raop_buffer_enqueue(raop_rtp->buffer, resent_packet, resent_packetlen, 1, 1);
                 } else if (logger_debug) {
                     /* type_c = 0x56 packets  with length 8 have been reported */
                     char *str = utils_data_to_string(packet, packetlen, 16);
@@ -563,7 +568,11 @@ raop_rtp_thread_udp(void *arg)
             //logger_log(raop_rtp->logger, LOGGER_INFO, "Would have data packet in queue");
             // Receiving audio data here
             saddrlen = sizeof(saddr);
-            packetlen = recvfrom(raop_rtp->dsock, (char *)packet, sizeof(packet), 0, NULL, NULL);
+            packetlen = recvfrom(raop_rtp->dsock, (char *)packet, sizeof(packet), 0,
+                                 (struct sockaddr *)&saddr, &saddrlen);
+            if (packetlen < 0 || !raop_ntp_is_sender(raop_rtp->ntp, &saddr, &data_heard)) {
+                continue;
+            }
             // rtp payload type
             //int type_d = packet[1] & ~0x80;
             //logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp_thread_udp type_d 0x%02x, packetlen = %d", type_d, packetlen);
@@ -596,8 +605,8 @@ raop_rtp_thread_udp(void *arg)
 	    
             if (raop_rtp->ct == 2 && packetlen == 44)  continue;   /* ignore the ALAC packets with format information only. */
 
-            int result = raop_buffer_enqueue(raop_rtp->buffer, packet, packetlen, 1);
-            assert(result >= 0);
+            /* GlassOS: a packet that cannot be kept (no memory) is lost, like one that did not arrive */
+            raop_buffer_enqueue(raop_rtp->buffer, packet, packetlen, 1, 0);
 
             if (!raop_rtp->initial_sync) {
                 /* wait until the first sync before dequeing ALAC */
@@ -660,6 +669,11 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
 
     assert(raop_rtp);
 
+    /* GlassOS: a thread that has ended by itself is joined first, or it would be in the way of the new one */
+    if (!raop_rtp_is_running(raop_rtp)) {
+        raop_rtp_stop(raop_rtp);
+    }
+
     MUTEX_LOCK(raop_rtp->run_mutex);
     if (raop_rtp->running || !raop_rtp->joined) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
@@ -682,13 +696,31 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }
-    *control_lport = raop_rtp->control_lport;
-    *data_lport = raop_rtp->data_lport;
+
+    /* GlassOS: another stream has another rtp clock: wait for its own first sync, as the first stream did */
+    raop_rtp->rtp_sync = 0;
+    raop_rtp->client_ntp_sync = 0;
+    raop_rtp->initial_sync = false;
+
     /* Create the thread and initialize running values */
     raop_rtp->running = 1;
     raop_rtp->joined = 0;
 
     THREAD_CREATE(raop_rtp->thread, raop_rtp_thread_udp, raop_rtp);
+    if (!raop_rtp->thread) {
+        /* GlassOS: THREAD_CREATE failed: there is nothing to join, so be stopped again */
+        logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp could not start its thread");
+        CLOSESOCKET(raop_rtp->csock);
+        raop_rtp->csock = -1;
+        CLOSESOCKET(raop_rtp->dsock);
+        raop_rtp->dsock = -1;
+        raop_rtp->running = 0;
+        raop_rtp->joined = 1;
+        MUTEX_UNLOCK(raop_rtp->run_mutex);
+        return;
+    }
+    *control_lport = raop_rtp->control_lport;
+    *data_lport = raop_rtp->data_lport;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -719,7 +751,9 @@ raop_rtp_set_metadata(raop_rtp_t *raop_rtp, const char *data, int datalen)
         return;
     }
     unsigned char *metadata = (unsigned char *) malloc(datalen);
-    assert(metadata);
+    if (!metadata) {
+        return;
+    }
     memcpy(metadata, data, datalen);
 
     /* Set metadata in thread instead */
@@ -741,11 +775,14 @@ raop_rtp_set_coverart(raop_rtp_t *raop_rtp, const char *data, int datalen)
         return;
     }
     unsigned char *coverart = (unsigned char *) malloc(datalen);
-    assert(coverart);
+    if (!coverart) {
+        return;
+    }
     memcpy(coverart, data, datalen);
 
     /* Set coverart in thread instead */
     MUTEX_LOCK(raop_rtp->run_mutex);
+    free(raop_rtp->coverart);    /* GlassOS: the one before, when the thread has not taken it yet */
     raop_rtp->coverart = coverart;
     raop_rtp->coverart_len = datalen;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
@@ -798,23 +835,22 @@ raop_rtp_flush(raop_rtp_t *raop_rtp, int next_seq)
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
+/* GlassOS: may be called at any time but from the thread itself: before a start, after the thread has ended by itself,
+ * twice. Whenever there is a thread to join it is joined, and what sockets are left are closed. */
 void
 raop_rtp_stop(raop_rtp_t *raop_rtp)
 {
     assert(raop_rtp);
 
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (!raop_rtp->running || raop_rtp->joined) {
-        MUTEX_UNLOCK(raop_rtp->run_mutex);
-        return;
-    }
+    int joined = raop_rtp->joined;
     raop_rtp->running = 0;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 
     /* Join the thread */
-    THREAD_JOIN(raop_rtp->thread);
+    if (!joined) {
+        THREAD_JOIN(raop_rtp->thread);
+    }
 
     if (raop_rtp->csock != -1) {
         CLOSESOCKET(raop_rtp->csock);

@@ -1,0 +1,605 @@
+diff --git a/lib/httpd.c b/lib/httpd.c
+index 8ef4101..b2092d3 100644
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -508,6 +508,20 @@ httpd_remove_known_connections(httpd_t *httpd) {
+     MUTEX_UNLOCK(httpd->run_mutex);
+ }
+ 
++/* GlassOS: removes what httpd_remove_known_connections marked, now and not in the next round of httpd_thread: a client
++ * may send the requests that start its streams together with the one that takes over, and the end of the old streams
++ * must not come after their start. Only for the callbacks of httpd_thread, which name their own connection: that one is
++ * in use, and goes in the next round if it is marked too. */
++void
++httpd_remove_marked_connections(httpd_t *httpd, void *except) {
++    for (int i = 0; i < httpd->max_connections; i++) {
++        http_connection_t *connection = &httpd->connections[i];
++        if (connection->connected && connection->user_data != except && httpd_is_removal_requested(httpd, connection)) {
++            httpd_remove_connection(httpd, connection, 0);
++        }
++    }
++}
++
+ void
+ httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type) {
+     MUTEX_LOCK(httpd->run_mutex);
+diff --git a/lib/httpd.h b/lib/httpd.h
+index 5680c10..dee4bda 100644
+--- a/lib/httpd.h
++++ b/lib/httpd.h
+@@ -22,9 +22,10 @@
+ #include "logger.h"
+ #include "http_request.h"
+ #include "http_response.h"
++#include "compat.h"
+ 
+ /* GlassOS: a client that is gone must not end the app with a SIGPIPE; systems without this flag have SO_NOSIGPIPE,
+- * see httpd.c */
++ * see httpd.c. The system's own definition, from compat.h, has to come first. */
+ #ifndef MSG_NOSIGNAL
+ #define MSG_NOSIGNAL 0
+ #endif
+@@ -49,6 +50,7 @@ struct httpd_callbacks_s {
+ typedef struct httpd_callbacks_s httpd_callbacks_t;
+ bool httpd_nohold(httpd_t *httpd);
+ void httpd_remove_known_connections(httpd_t *httpd);
++void httpd_remove_marked_connections(httpd_t *httpd, void *except);
+ void httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type);
+ 
+ int httpd_set_connection_type (httpd_t *http, void *user_data, connection_type_t type);
+diff --git a/lib/mirror_buffer.c b/lib/mirror_buffer.c
+index c93ee7f..dbe341b 100644
+--- a/lib/mirror_buffer.c
++++ b/lib/mirror_buffer.c
+@@ -125,7 +125,9 @@ void mirror_buffer_decrypt(mirror_buffer_t *mirror_buffer, unsigned char* input,
+     aes_ctr_decrypt(mirror_buffer->aes_ctx, input + mirror_buffer->nextDecryptCount,
+                     input + mirror_buffer->nextDecryptCount, encryptlen);
+     // Copy to output
+-    memcpy(output + mirror_buffer->nextDecryptCount, input + mirror_buffer->nextDecryptCount, encryptlen);
++    if (output != input) {   /* GlassOS: a dropped frame is decrypted in place */
++        memcpy(output + mirror_buffer->nextDecryptCount, input + mirror_buffer->nextDecryptCount, encryptlen);
++    }
+     // int outputlength = mirror_buffer->nextDecryptCount + encryptlen;
+     // Processing remaining length
+     int restlen = (inputLen - mirror_buffer->nextDecryptCount) % 16;
+diff --git a/lib/raop.c b/lib/raop.c
+index 7d09b40..2a9c2e5 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -128,6 +128,7 @@ struct raop_conn_s {
+     char *client_session_id;
+     bool authenticated;
+     bool have_active_remote;
++    bool counted;    /* GlassOS: conn_init was called for it, see count_as_sender */
+     /* GlassOS: how far pair-setup-pin got on this connection: 0 not started, 1 user created, 2 proof accepted */
+     unsigned char pin_step;
+     /* GlassOS: raop->pin_renewals when pair-setup-pin began here */
+@@ -202,14 +203,24 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
+     conn->authenticated = false;
+ 
+     conn->have_active_remote = false;
+-    
+-    if (raop->callbacks.conn_init) {
+-        raop->callbacks.conn_init(raop->callbacks.cls);
+-    }
+ 
+     return conn;
+ }
+ 
++/* GlassOS: conn_init tells the app that a sender is there. It was called for every connection, so one that only asked
++ * for /info, or never gave the PIN, kept the app from seeing that the last sender had left. Now it is called once the
++ * connection has a type, which takes the PIN if there is one. */
++static void
++count_as_sender(raop_conn_t *conn) {
++    raop_t *raop = conn->raop;
++    if (!conn->counted) {
++        conn->counted = true;
++        if (raop->callbacks.conn_init) {
++            raop->callbacks.conn_init(raop->callbacks.cls);
++        }
++    }
++}
++
+ /* GlassOS: logs a binary plist as text, without its data; this was in two places, and took for granted that the plist
+  * can be read */
+ static void
+@@ -359,6 +370,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                     if (authorized) {
+                         logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);
+                         httpd_remove_known_connections(raop->httpd);
++                        httpd_remove_marked_connections(raop->httpd, ptr);
+                         if (raop->callbacks.video_reset) {
+                             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_NOHOLD);
+                         }
+@@ -373,6 +385,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                 logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
+                 httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
+                 conn->connection_type = CONNECTION_TYPE_RAOP;
++                count_as_sender(conn);
+             }
+         } else if (!authorized) {
+             /* GlassOS: a request that needs no PIN: left unclassified */
+@@ -386,6 +399,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+             memcpy(conn->client_session_id, client_session_id, strlen(client_session_id));
+             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
+             conn->connection_type = CONNECTION_TYPE_AIRPLAY;
++            count_as_sender(conn);
+             /* airplay video has been requested: shut down any running RAOP udp services */
+             raop_conn_t *raop_conn = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
+             if (raop_conn) {
+@@ -414,6 +428,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type HLS", ptr);            
+             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_HLS);
+             conn->connection_type = CONNECTION_TYPE_HLS;
++            count_as_sender(conn);
+         } else {
+             logger_log(raop->logger, LOGGER_WARNING, "connection from unknown connection type");
+         }	  
+@@ -623,7 +638,7 @@ conn_destroy(void *ptr) {
+         }
+     }
+ 
+-    if (raop->callbacks.conn_destroy) {
++    if (conn->counted && raop->callbacks.conn_destroy) {
+         raop->callbacks.conn_destroy(raop->callbacks.cls);
+     }
+ 
+diff --git a/lib/raop_ntp.c b/lib/raop_ntp.c
+index cbf9017..ab00689 100644
+--- a/lib/raop_ntp.c
++++ b/lib/raop_ntp.c
+@@ -54,6 +54,12 @@
+ /* GlassOS: after so long without a packet the sender may have changed its address; its answers come every 3 s */
+ #define RAOP_SENDER_SILENT_NSECS 4000000000ull
+ 
++#ifdef __APPLE__
++#define RAOP_NTP_WAIT_CLOCK CLOCK_REALTIME
++#else
++#define RAOP_NTP_WAIT_CLOCK CLOCK_MONOTONIC
++#endif
++
+ typedef struct raop_ntp_data_s {
+     uint64_t time; // The local wall clock time at time of ntp packet arrival
+     uint64_t dispersion;
+@@ -203,7 +209,15 @@ raop_ntp_t *raop_ntp_init(logger_t *logger, raop_callbacks_t *callbacks, const c
+ 
+     MUTEX_CREATE(raop_ntp->run_mutex);
+     MUTEX_CREATE(raop_ntp->wait_mutex);
+-    COND_CREATE(raop_ntp->wait_cond);
++    /* GlassOS: the wait between two questions goes by the steady clock where that can be chosen (not on macOS): by the
++     * other one it lasted an hour longer when the clock was set back an hour */
++    pthread_condattr_t steady;
++    pthread_condattr_init(&steady);
++#ifndef __APPLE__
++    pthread_condattr_setclock(&steady, RAOP_NTP_WAIT_CLOCK);
++#endif
++    pthread_cond_init(&raop_ntp->wait_cond, &steady);
++    pthread_condattr_destroy(&steady);
+     MUTEX_CREATE(raop_ntp->sync_params_mutex);
+     return raop_ntp;
+ }
+@@ -228,22 +242,37 @@ raop_ntp_destroy(raop_ntp_t *raop_ntp)
+ bool
+ raop_ntp_is_sender(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from, uint64_t *heard)
+ {
+-    const struct sockaddr_storage *remote = &raop_ntp->remote_saddr;
+-    uint64_t now = raop_ntp_get_local_time();
+-    bool same = false;
++    uint64_t now = raop_ntp_get_steady_time();
++    if (raop_ntp_is_sender_address(raop_ntp, from)) {
++        *heard = now;
++        return true;
++    }
++    return now - *heard > RAOP_SENDER_SILENT_NSECS;
++}
+ 
++/* GlassOS: whether this is the address of the sender's RTSP connection (the port is another one) */
++bool
++raop_ntp_is_sender_address(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from)
++{
++    const struct sockaddr_storage *remote = &raop_ntp->remote_saddr;
+     if (from->ss_family == AF_INET && remote->ss_family == AF_INET) {
+-        same = !memcmp(&((const struct sockaddr_in *) from)->sin_addr,
++        return !memcmp(&((const struct sockaddr_in *) from)->sin_addr,
+                        &((const struct sockaddr_in *) remote)->sin_addr, sizeof(struct in_addr));
+     } else if (from->ss_family == AF_INET6 && remote->ss_family == AF_INET6) {
+-        same = !memcmp(&((const struct sockaddr_in6 *) from)->sin6_addr,
++        return !memcmp(&((const struct sockaddr_in6 *) from)->sin6_addr,
+                        &((const struct sockaddr_in6 *) remote)->sin6_addr, sizeof(struct in6_addr));
+     }
+-    if (same) {
+-        *heard = now;
+-        return true;
+-    }
+-    return now - *heard > RAOP_SENDER_SILENT_NSECS;
++    return false;
++}
++
++/* GlassOS: nanoseconds that no change of the clock moves, for how long something took; the time of the streams is
++ * raop_ntp_get_local_time */
++uint64_t
++raop_ntp_get_steady_time(void)
++{
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return (uint64_t) now.tv_sec * SECOND_IN_NSECS + (uint64_t) now.tv_nsec;
+ }
+ 
+ unsigned short raop_ntp_get_port(raop_ntp_t *raop_ntp) {
+@@ -339,6 +368,7 @@ raop_ntp_thread(void *arg)
+ 
+         // Send request
+         uint64_t send_time = raop_ntp_get_local_time();
++        uint64_t asked = raop_ntp_get_steady_time();
+         byteutils_put_ntp_timestamp(request, 24, send_time);
+         if (recv_time) {
+             byteutils_put_long_be(request, 8, client_ref_time);
+@@ -368,7 +398,7 @@ raop_ntp_thread(void *arg)
+                 answered = (response_len >= (int) sizeof(request) &&
+                             raop_ntp_is_sender(raop_ntp, &saddr, &sender_heard));
+             } while (!answered && response_len >= 0 && raop_ntp_is_running(raop_ntp) &&
+-                     raop_ntp_get_local_time() - send_time < RAOP_NTP_ANSWER_NSECS);
++                     raop_ntp_get_steady_time() - asked < RAOP_NTP_ANSWER_NSECS);
+             if (!answered) {
+                 char time[30];
+                 ntp_timestamp_to_time(send_time, time, sizeof(time));
+@@ -437,7 +467,7 @@ raop_ntp_thread(void *arg)
+         // Sleep for 3 seconds
+         struct timespec wait_time;
+         MUTEX_LOCK(raop_ntp->wait_mutex);
+-        clock_gettime(CLOCK_REALTIME, &wait_time);
++        clock_gettime(RAOP_NTP_WAIT_CLOCK, &wait_time);
+         wait_time.tv_sec += 3;
+         /* GlassOS: raop_ntp_stop clears running, then signals with wait_mutex held. A signal from before this wait is
+          * lost, so do not wait when running is cleared already. */
+diff --git a/lib/raop_ntp.h b/lib/raop_ntp.h
+index 4cd992f..deae7a8 100644
+--- a/lib/raop_ntp.h
++++ b/lib/raop_ntp.h
+@@ -40,6 +40,8 @@ unsigned short raop_ntp_get_port(raop_ntp_t *raop_ntp);
+ void raop_ntp_destroy(raop_ntp_t *raop_rtp);
+ 
+ bool raop_ntp_is_sender(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from, uint64_t *heard);
++bool raop_ntp_is_sender_address(raop_ntp_t *raop_ntp, const struct sockaddr_storage *from);
++uint64_t raop_ntp_get_steady_time(void);
+ 
+ uint64_t raop_ntp_timestamp_to_nano_seconds(uint64_t ntp_timestamp, bool account_for_epoch_diff);
+ uint64_t raop_remote_timestamp_to_nano_seconds(raop_ntp_t *raop_ntp, uint64_t timestamp);
+diff --git a/lib/raop_rtp_mirror.c b/lib/raop_rtp_mirror.c
+index 3feaa49..725caf0 100644
+--- a/lib/raop_rtp_mirror.c
++++ b/lib/raop_rtp_mirror.c
+@@ -29,6 +29,7 @@
+ #include <winsock2.h>
+ #else
+ #include <netinet/tcp.h>
++#include <poll.h>
+ #endif
+ 
+ #include "raop.h"
+@@ -90,6 +91,7 @@ struct raop_rtp_mirror_s {
+ 
+     /* mirror buffer for decryption */
+     mirror_buffer_t *buffer;
++    uint64_t stream_connection_id;    /* GlassOS: what its key was made from */
+ 
+     /* Remote address as sockaddr */
+     struct sockaddr_storage remote_saddr;
+@@ -176,6 +178,7 @@ raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamCon
+     /* GlassOS: a new key is for a new stream. End the one before, which may be decrypting with the old key: a sender
+      * may set up a stream again without a TEARDOWN, after its data connection was closed. */
+     raop_rtp_mirror_stop(raop_rtp_mirror);
++    raop_rtp_mirror->stream_connection_id = *streamConnectionID;
+     mirror_buffer_init_aes(raop_rtp_mirror->buffer, streamConnectionID);
+ }
+ 
+@@ -187,6 +190,83 @@ raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamCon
+ /* GlassOS: how much of a unit is worth converting to hex: a log message holds 4095 characters */
+ #define LOG_BYTES(len) ((len) < 1300 ? (len) : 1300)
+ 
++/* GlassOS: a connection from another address than the sender's gets the stream only if none came from the sender's in
++ * this time (ms) */
++#define MIRROR_OTHER_ADDRESS_WAIT 2000
++
++/* GlassOS: what a new data connection needs (this was in the thread); false if it is of no use */
++static bool
++raop_rtp_mirror_prepare_socket(raop_rtp_mirror_t *raop_rtp_mirror, int fd)
++{
++    // We're calling recv for a certain amount of data, so we need a timeout
++    struct timeval tv;
++    tv.tv_sec = 0;
++    tv.tv_usec = 5000;
++    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, CAST &tv, sizeof(tv)) < 0) {
++        int sock_err = SOCKET_GET_ERROR();
++        logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
++                   "raop_rtp_mirror could not set stream socket timeout %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++        /* GlassOS: one that was reset by now does not end the stream (macOS reports that here) */
++        return false;
++    }
++
++    int option = 1;
++    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, CAST &option, sizeof(option)) < 0) {
++        int sock_err = SOCKET_GET_ERROR();
++        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
++                   "raop_rtp_mirror could not set stream socket keepalive %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++    }
++    option = 60;
++    if (setsockopt(fd, SOL_TCP, TCP_KEEPIDLE, CAST &option, sizeof(option)) < 0) {
++        int sock_err = SOCKET_GET_ERROR();
++        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
++                   "raop_rtp_mirror could not set stream socket keepalive time %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++    }
++/* OpenBSD does not have these options.  */
++#ifndef __OpenBSD__
++    option = 10;
++    if (setsockopt(fd, SOL_TCP, TCP_KEEPINTVL, CAST &option, sizeof(option)) < 0) {
++        int sock_err = SOCKET_GET_ERROR();
++        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
++                   "raop_rtp_mirror could not set stream socket keepalive interval %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++    }
++    option = 6;
++    if (setsockopt(fd, SOL_TCP, TCP_KEEPCNT, CAST &option, sizeof(option)) < 0) {
++        int sock_err = SOCKET_GET_ERROR();
++        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
++                   "raop_rtp_mirror could not set stream socket keepalive probes %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++    }
++#endif /* !__OpenBSD__ */
++    return true;
++}
++
++/* GlassOS: whether the other end has closed a connection, also when what it sent before was not read yet */
++#if defined(__linux__) && !defined(POLLRDHUP)
++#define POLLRDHUP 0x2000    /* in glibc only with _GNU_SOURCE */
++#elif !defined(POLLRDHUP)
++#define POLLRDHUP 0         /* POLLHUP says it there */
++#endif
++static bool
++socket_is_closed(int fd)
++{
++    struct pollfd pfd = { fd, POLLIN | POLLRDHUP, 0 };
++    return poll(&pfd, 1, 0) == 1 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL));
++}
++
++/* GlassOS: ends a data connection, with what had come of its packet */
++static void
++raop_rtp_mirror_drop_stream(int *stream_fd, unsigned char **payload, bool *have_header, unsigned int *readstart)
++{
++    if (*stream_fd != -1) {
++        CLOSESOCKET(*stream_fd);
++        *stream_fd = -1;
++    }
++    free(*payload);
++    *payload = NULL;
++    *have_header = false;
++    *readstart = 0;
++}
++
+ /**
+  * Mirror
+  */
+@@ -220,6 +300,12 @@ raop_rtp_mirror_thread(void *arg)
+     bool unsupported_codec = false;
+     bool video_stream_suspended = false;
+     bool first_packet = true;
++    /* GlassOS: anybody on the network can connect to the data port, and the first one got the stream. It belongs to the
++     * address of the RTSP connection now. A sender with two addresses may use its other one: that waits in other_fd,
++     * and is used if the sender's own does not come. Once it has come, no other address gets in. */
++    bool sender_seen = false;
++    int other_fd = -1;
++    const uint64_t listening_since = raop_ntp_get_steady_time();
+     
+     /* GlassOS: called from here, not from raop_rtp_mirror_start: no lock is held, and it comes before the other one */
+     if (raop_rtp_mirror->callbacks.mirror_video_running) {
+@@ -244,12 +330,21 @@ raop_rtp_mirror_thread(void *arg)
+         /* Get the correct nfds value and set rfds */
+         FD_ZERO(&rfds);
+         int nfds = 0;
+-        if (stream_fd == -1) {
++        if (stream_fd == -1 && other_fd != -1 &&
++            raop_ntp_get_steady_time() - listening_since > MIRROR_OTHER_ADDRESS_WAIT * 1000000ull) {
++            logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror: the data comes from another address");
++            stream_fd = other_fd;
++            other_fd = -1;
++        }
++        if (stream_fd == -1 || !sender_seen) {
+             FD_SET(raop_rtp_mirror->mirror_data_sock, &rfds);
+             nfds = raop_rtp_mirror->mirror_data_sock+1;
+-        } else {
++        }
++        if (stream_fd != -1) {
+             FD_SET(stream_fd, &rfds);
+-            nfds = stream_fd+1;
++            if (nfds <= stream_fd) {
++                nfds = stream_fd+1;
++            }
+         }
+         int ret = select(nfds, &rfds, NULL, NULL, &tv);
+         if (ret == 0) {
+@@ -263,15 +358,12 @@ raop_rtp_mirror_thread(void *arg)
+             break;
+         }
+ 
+-        if (stream_fd == -1 &&
+-	    (raop_rtp_mirror && raop_rtp_mirror->mirror_data_sock >= 0) &&
+-            FD_ISSET(raop_rtp_mirror->mirror_data_sock, &rfds)) {
++        if (FD_ISSET(raop_rtp_mirror->mirror_data_sock, &rfds)) {
+             struct sockaddr_storage saddr;
+-            socklen_t saddrlen = 0;
++            socklen_t saddrlen = sizeof(saddr);
+             logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror accepting client");
+-            saddrlen = sizeof(saddr);
+-            stream_fd = accept(raop_rtp_mirror->mirror_data_sock, (struct sockaddr *)&saddr, &saddrlen);
+-            if (stream_fd == -1) {
++            int fd = accept(raop_rtp_mirror->mirror_data_sock, (struct sockaddr *)&saddr, &saddrlen);
++            if (fd == -1) {
+                 int sock_err = SOCKET_GET_ERROR();
+                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                            "raop_rtp_mirror error in accept %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+@@ -279,49 +371,45 @@ raop_rtp_mirror_thread(void *arg)
+                 if (sock_err == SOCKET_ERRORNAME(ECONNABORTED)) continue;
+                 break;
+             }
+-
+-            // We're calling recv for a certain amount of data, so we need a timeout
+-            struct timeval tv;
+-            tv.tv_sec = 0;
+-            tv.tv_usec = 5000;
+-            if (setsockopt(stream_fd, SOL_SOCKET, SO_RCVTIMEO, CAST &tv, sizeof(tv)) < 0) {
+-                int sock_err = SOCKET_GET_ERROR();
+-                logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+-                           "raop_rtp_mirror could not set stream socket timeout %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+-                /* GlassOS: nor does one that was reset by now (macOS reports that here) */
+-                CLOSESOCKET(stream_fd);
+-                stream_fd = -1;
+-                continue;
+-            }
+-
+-            int option = 1;
+-            if (setsockopt(stream_fd, SOL_SOCKET, SO_KEEPALIVE, CAST &option, sizeof(option)) < 0) {
+-                int sock_err = SOCKET_GET_ERROR();
+-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+-                           "raop_rtp_mirror could not set stream socket keepalive %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+-            }
+-            option = 60;
+-            if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPIDLE, CAST &option, sizeof(option)) < 0) {
+-                int sock_err = SOCKET_GET_ERROR();
+-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+-                           "raop_rtp_mirror could not set stream socket keepalive time %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++            bool from_sender = raop_ntp_is_sender_address(raop_rtp_mirror->ntp, &saddr);
++            if (other_fd != -1 && socket_is_closed(other_fd)) {
++                CLOSESOCKET(other_fd);
++                other_fd = -1;
+             }
+-/* OpenBSD does not have these options.  */
+-#ifndef __OpenBSD__
+-            option = 10;
+-            if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPINTVL, CAST &option, sizeof(option)) < 0) {
+-                int sock_err = SOCKET_GET_ERROR();
+-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+-                           "raop_rtp_mirror could not set stream socket keepalive interval %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++            if (stream_fd != -1 && socket_is_closed(stream_fd)) {
++                /* the sender, on its other address, may be back before the end of its last connection was read */
++                raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+             }
+-            option = 6;
+-            if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPCNT, CAST &option, sizeof(option)) < 0) {
+-                int sock_err = SOCKET_GET_ERROR();
+-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+-                           "raop_rtp_mirror could not set stream socket keepalive probes %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
++            if ((!from_sender && (sender_seen || stream_fd != -1 || other_fd != -1)) ||
++                !raop_rtp_mirror_prepare_socket(raop_rtp_mirror, fd)) {
++                CLOSESOCKET(fd);
++            } else if (!from_sender) {
++                other_fd = fd;
++            } else {
++                /* the sender itself: what another address began ends here */
++                if (other_fd != -1) {
++                    CLOSESOCKET(other_fd);
++                    other_fd = -1;
++                }
++                if (stream_fd != -1) {
++                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
++                }
++                if (!sender_seen) {
++                    /* nothing stays of its packets: keystream, codec, parameter sets, time */
++                    mirror_buffer_init_aes(raop_rtp_mirror->buffer, &raop_rtp_mirror->stream_connection_id);
++                    codec = VIDEO_CODEC_UNKNOWN;
++                    h265_video = false;
++                    conn_reset = false;
++                    free(sps_pps);
++                    sps_pps = NULL;
++                    prepend_sps_pps = false;
++                    first_packet = true;
++                }
++                sender_seen = true;
++                stream_fd = fd;
++                continue;    /* rfds is for the old one */
+             }
+-#endif /* !__OpenBSD__ */
+-            readstart = 0;
++            /* the connection in use is still read this time round: others that keep connecting do not hold it up */
+         }
+ 
+         if (stream_fd != -1 && FD_ISSET(stream_fd, &rfds)) {
+@@ -337,13 +425,16 @@ raop_rtp_mirror_thread(void *arg)
+                     logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
+                                "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
+                     /* GlassOS: close our end too, then wait for another connection */
+-                    CLOSESOCKET(stream_fd);
+-                    stream_fd = -1;
++                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                     continue;
+                 } else if (ret == -1) {
+                     int sock_err = SOCKET_GET_ERROR();
+                     if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK) ||
+                         sock_err == SOCKET_ERRORNAME(EINTR)) continue; // Timeouts can happen even if the connection is fine
++                    if (!sender_seen) {
++                        raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
++                        continue;    /* GlassOS: not the sender's own connection, which may still come */
++                    }
+                     logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                                "raop_rtp_mirror error  in header recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                     if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
+@@ -362,8 +453,7 @@ raop_rtp_mirror_thread(void *arg)
+                     /* GlassOS: without the payload the next packet cannot be found either */
+                     logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                                "raop_rtp_mirror: no room for a payload of %u bytes, closing the connection", announced);
+-                    CLOSESOCKET(stream_fd);
+-                    stream_fd = -1;
++                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                     continue;
+                 }
+                 payload_size = (int) announced;
+@@ -384,11 +474,19 @@ raop_rtp_mirror_thread(void *arg)
+                 ret = recv(stream_fd, CAST pos, payload_size - readstart, 0);
+                 if (ret == 0) {
+                     logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror tcp socket was closed by client (recv returned 0)");
++                    if (!sender_seen) {
++                        raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
++                        continue;    /* GlassOS: the sender's own connection may still come */
++                    }
+                     break;
+                 } else if (ret == -1) {
+                     int sock_err = SOCKET_GET_ERROR();
+                     if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK) ||
+                         sock_err == SOCKET_ERRORNAME(EINTR)) continue; // Timeouts can happen even if the connection is fine
++                    if (!sender_seen) {
++                        raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
++                        continue;    /* GlassOS: as above */
++                    }
+                     logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror error in recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                     if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
+                     break;
+@@ -908,6 +1006,12 @@ raop_rtp_mirror_thread(void *arg)
+             readstart = 0;
+             have_header = false;
+             if (unsupported_codec) {
++                if (!sender_seen) {
++                    /* GlassOS: that does not end the stream of the sender, whose own connection may still come */
++                    unsupported_codec = false;
++                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
++                    continue;
++                }
+                 break;
+             }
+         }
+@@ -919,6 +1023,9 @@ raop_rtp_mirror_thread(void *arg)
+     if (stream_fd != -1) {
+         CLOSESOCKET(stream_fd);
+     }
++    if (other_fd != -1) {
++        CLOSESOCKET(other_fd);
++    }
+     /* GlassOS: and the port, also when the thread ends by itself: a sender would connect to it and get no further.
+      * raop_rtp_mirror_stop looks at it only after joining the thread. */
+     CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+@@ -956,7 +1063,8 @@ raop_rtp_mirror_init_socket(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
+     }
+ 
+     /* Listen to the data socket if using TCP */
+-    if (listen(dsock, 1) < 0) {
++    /* GlassOS: with room for one, others that keep connecting could leave none for the sender */
++    if (listen(dsock, 16) < 0) {
+         goto sockets_cleanup;
+     }
+ 

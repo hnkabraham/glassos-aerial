@@ -38,32 +38,42 @@ object ReceiverScreen {
 
     fun content(s: AirPlayStatus): Content = when {
         s.state != State.RUNNING -> Content.OFF
-        s.pin != null -> Content.PIN
+        // Any device can ask for the code, so it never takes a picture's place: see [codeOverVideo].
         s.mode == Mode.MIRROR || s.mode == Mode.VIDEO -> Content.VIDEO
+        s.pin != null -> Content.PIN
         s.mode == Mode.AUDIO -> Content.NOW_PLAYING
         s.connections > 0 -> Content.CONNECTING
         else -> Content.READY
     }
 
+    /** The code shows on a card in the corner of the picture. */
+    fun codeOverVideo(s: AirPlayStatus): Boolean = content(s) == Content.VIDEO && s.pin != null
+
     /**
-     * A PIN, a mirrored screen, a video, or music with its track known: what the screen shows a session for. Music
-     * without a track (a sender that just stopped mirroring) is not: the screen goes back to what was there.
+     * A PIN, a mirrored screen, a video, or music with its track known: what the screen shows a session for. A sender
+     * that stopped mirroring and stays connected (idle, or music without a track yet) is not: the screen goes back to
+     * what was there.
      */
-    private fun inSession(s: AirPlayStatus) = s.state == State.RUNNING &&
+    fun inSession(s: AirPlayStatus) = s.state == State.RUNNING &&
         (s.pin != null || s.mode == Mode.MIRROR || s.mode == Mode.VIDEO || (s.mode == Mode.AUDIO && s.title.isNotEmpty()))
 
     /**
      * The screen closes by itself: the receiver stopped, or the session it showed ended (mirroring stopped, the PIN
-     * was entered or dismissed and nothing followed). Opened by SHOW with nothing playing, it stays until Back.
+     * was entered or dismissed and nothing followed). Opened by SHOW with nothing playing, it stays until Back. A
+     * session that Back had [hidden] goes back to being hidden once the code that brought the screen up is gone, and so
+     * does music that played on without a screen, if the screen came only [forCode].
      */
-    fun ended(before: AirPlayStatus, now: AirPlayStatus): Boolean =
-        (before.state == State.RUNNING && now.state != State.RUNNING) || (inSession(before) && !inSession(now))
+    fun ended(before: AirPlayStatus, now: AirPlayStatus, hidden: Boolean = false, forCode: Boolean = false): Boolean =
+        (before.state == State.RUNNING && now.state != State.RUNNING) || (inSession(before) && !inSession(now)) ||
+            (before.pin != null && now.pin == null &&
+                (hidden || (forCode && before.mode == Mode.AUDIO && now.mode == Mode.AUDIO)))
 
     /**
      * The screen opened for [t] finds nothing to show when it first hears from the receiver (the session ended while
-     * it opened): it closes. Opened by SHOW, it stays.
+     * it opened, or only one that Back had [hidden] is left): it closes. Opened by SHOW, it stays.
      */
-    fun stale(t: Trigger, now: AirPlayStatus): Boolean = t != Trigger.SHOW && !inSession(now)
+    fun stale(t: Trigger, now: AirPlayStatus, hidden: Boolean = false): Boolean =
+        t != Trigger.SHOW && (!inSession(now) || (hidden && now.pin == null))
 
     /** The screen keeps the TV awake: a sender is connected, or something shows. */
     fun keepsScreenOn(s: AirPlayStatus): Boolean = s.state == State.RUNNING && (s.connections > 0 || s.mode != Mode.IDLE || s.pin != null)
@@ -76,7 +86,7 @@ object ReceiverScreen {
         Content.OFF -> if (s.state == State.STARTING) "Starting…" else "Screen Mirroring is off"
         Content.READY -> "Ready as “${s.name}”"
         Content.CONNECTING -> "Connecting…"
-        Content.PIN -> "Enter this code on your iPhone, iPad or Mac"
+        Content.PIN -> CODE_LINE
         Content.VIDEO -> "Mirroring"
         Content.NOW_PLAYING -> "Playing"
     }
@@ -86,8 +96,12 @@ object ReceiverScreen {
         Content.OFF -> ""
         Content.READY -> "On your iPhone, iPad or Mac, open Screen Mirroring and choose “${s.name}”."
         Content.CONNECTING -> "Back returns to GlassOS."
-        Content.PIN -> "Back closes the code."
+        Content.PIN -> CODE_HINT
         Content.VIDEO -> "Back hides this screen. Mirroring goes on."
         Content.NOW_PLAYING -> "Back returns to GlassOS. The music goes on."
     }
+
+    /** The code's own two lines, also over a picture. */
+    const val CODE_LINE = "Enter this code on your iPhone, iPad or Mac"
+    const val CODE_HINT = "Back closes the code."
 }

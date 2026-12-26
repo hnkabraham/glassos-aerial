@@ -41,8 +41,42 @@ class ReceiverScreenTest {
         assertEquals(Content.VIDEO, ReceiverScreen.content(mirror))
         assertEquals(Content.VIDEO, ReceiverScreen.content(ready.copy(mode = Mode.VIDEO)))
         assertEquals(Content.NOW_PLAYING, ReceiverScreen.content(music))
-        // A PIN comes first, even while the mirror stream is being set up.
-        assertEquals(Content.PIN, ReceiverScreen.content(mirror.copy(pin = "1234")))
+        assertEquals(Content.PIN, ReceiverScreen.content(pin))
+        assertEquals("over music", Content.PIN, ReceiverScreen.content(music.copy(pin = "1234")))
+    }
+
+    @Test fun aCodeAnotherDeviceAskedForLeavesThePictureUp() {
+        val asked = mirror.copy(pin = "1234")
+        assertEquals(Content.VIDEO, ReceiverScreen.content(asked))
+        assertTrue(ReceiverScreen.codeOverVideo(asked))
+        assertFalse("entered, closed or expired", ReceiverScreen.codeOverVideo(mirror))
+        assertFalse("a screen of its own", ReceiverScreen.codeOverVideo(pin))
+        assertFalse(ReceiverScreen.codeOverVideo(asked.copy(state = State.STOPPED)))
+        assertFalse("the picture goes on without it", ReceiverScreen.ended(asked, mirror))
+        assertFalse("the code stays when the picture ends", ReceiverScreen.ended(asked, pin))
+    }
+
+    @Test fun aHiddenSessionHidesAgainWhenTheCodeIsGone() {
+        val asked = mirror.copy(pin = "1234")
+        assertTrue(ReceiverScreen.ended(asked, mirror, hidden = true))
+        assertFalse("nothing closes while the code shows", ReceiverScreen.ended(asked, asked.copy(activityVisible = true), hidden = true))
+        assertFalse("not hidden", ReceiverScreen.ended(asked, mirror, hidden = false))
+    }
+
+    @Test fun musicGoesOnWithoutTheScreenThatCameForACode() {
+        val music = ready.copy(mode = Mode.AUDIO, title = "Song", connections = 1)
+        val asked = music.copy(pin = "1234")
+        assertTrue(ReceiverScreen.ended(asked, music, forCode = true))
+        assertFalse("opened by hand", ReceiverScreen.ended(asked, music, forCode = false))
+        assertFalse("the music of the device that gave the code", ReceiverScreen.ended(ready.copy(pin = "1234"), music, forCode = true))
+        assertFalse("its mirrored screen", ReceiverScreen.ended(ready.copy(pin = "1234"), mirror, forCode = true))
+    }
+
+    @Test fun aCodeGoneBeforeTheScreenCameLeavesAHiddenSessionHidden() {
+        assertTrue(ReceiverScreen.stale(ReceiverScreen.Trigger.PIN, mirror, hidden = true))
+        assertFalse(ReceiverScreen.stale(ReceiverScreen.Trigger.PIN, mirror.copy(pin = "1234"), hidden = true))
+        assertFalse(ReceiverScreen.stale(ReceiverScreen.Trigger.SHOW, mirror, hidden = true))
+        assertFalse(ReceiverScreen.stale(ReceiverScreen.Trigger.MIRROR_START, mirror, hidden = false))
     }
 
     @Test fun theScreenClosesWhenItsSessionEndsOrTheReceiverStops() {
@@ -53,7 +87,8 @@ class ReceiverScreenTest {
         assertTrue("restart for new settings", ReceiverScreen.ended(ready, ready.copy(state = State.STARTING)))
         assertFalse("PIN entered, mirroring follows", ReceiverScreen.ended(mirror.copy(pin = "1234"), mirror))
         assertFalse("mirroring turns into music", ReceiverScreen.ended(mirror, music))
-        assertTrue("mirroring stopped, the sender lingers", ReceiverScreen.ended(mirror, music.copy(title = "", artist = "")))
+        assertTrue("mirroring stopped, the sender lingers", ReceiverScreen.ended(mirror, ready.copy(connections = 1)))
+        assertTrue("music without a track yet", ReceiverScreen.ended(mirror, music.copy(title = "", artist = "")))
         assertTrue(ReceiverScreen.ended(music, ready.copy(connections = 1)))
         assertFalse("opened by SHOW with nothing on", ReceiverScreen.ended(ready, ready))
         assertFalse(ReceiverScreen.ended(ready, ready.copy(connections = 1)))

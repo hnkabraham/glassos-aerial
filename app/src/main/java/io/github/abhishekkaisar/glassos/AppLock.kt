@@ -79,11 +79,23 @@ class LockSession {
     var pkg: String? = null
         @Synchronized get
         private set
-    private var at = 0L
+    /** When the code opened it. */
+    var at = 0L
+        @Synchronized get
+        private set
 
     @Synchronized fun unlock(pkg: String, now: Long) { this.pkg = pkg; at = now }
 
     @Synchronized fun end() { pkg = null }
+
+    /**
+     * The wall clock reads [now], and events after [from] are new. An unlock later than now is from before the clock
+     * went back, and the next app to open ends it. [seen] is [at] from before the clock was read: an unlock made since
+     * then is a new one, and stays.
+     */
+    @Synchronized fun clockAt(seen: Long, now: Long, from: Long) {
+        if (at == seen && UsagePoll.isAhead(seen, now)) at = minOf(seen, from)
+    }
 
     /** [pkg] came to the front at [time]. True when it is locked and needs the code. */
     @Synchronized fun front(pkg: String, time: Long, locked: Set<String>): Boolean {

@@ -64,6 +64,9 @@ def captions_ok(p):
         return False
 DOCUMENTS = "/sdcard/Documents/GlassOS-Aerial"
 CERT = "235c4b2e2dc61d035bbcde530ab3ac94c8a2f653ffa9607ea9e87d379d8d0441"
+# The bundle's record of the build "Update GlassOS" installs. A bundle without it has only active-build.json, beside
+# its saved scenery.
+CURRENT_BUILD = "current-build.json"
 COLLECTIONS = {
     "all": "All scenes",
     "coast": "Coastlines",
@@ -138,6 +141,30 @@ def name(value):
         r"[A-Za-z0-9][A-Za-z0-9_.-]{0,180}", value
     ):
         raise Error("Invalid managed filename.")
+    return value
+
+
+def build_record(value):
+    """The contents of current-build.json, checked. The Error names every field that is missing or wrong."""
+    if not isinstance(value, dict):
+        raise Error(CURRENT_BUILD + " is not valid: it must be a JSON object.")
+
+    def text(key, pattern):
+        return isinstance(value.get(key), str) and re.fullmatch(pattern, value[key])
+
+    good = {
+        "apk_file": text("apk_file", r"[^\0]+")
+        and not Path(value["apk_file"]).is_absolute()
+        and ".." not in Path(value["apk_file"]).parts,
+        "apk_sha256": text("apk_sha256", r"[0-9a-f]{64}"),
+        "version_code": type(value.get("version_code")) is int and value["version_code"] > 0,
+        "version_name": text("version_name", r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,60}"),
+        "package": value.get("package") == PACKAGE,
+        "certificate_sha256": value.get("certificate_sha256") == CERT,
+    }
+    bad = [key for key, valid in good.items() if not valid]
+    if bad:
+        raise Error(f"{CURRENT_BUILD} is not valid: check {', '.join(bad)}.")
     return value
 
 
@@ -532,6 +559,7 @@ class Manager:
                 jobs=json.loads(json.dumps(self.jobs[-30:])),
                 backups=self.backups(),
                 bundle_available=bool(self.bundle),
+                build=self.build_shown(),
                 data_dir=str(self.data),
             )
             return public
@@ -1125,12 +1153,58 @@ class Manager:
         log("Backup copied. Choose it and confirm Restore on the TV.")
         return {"confirmation": "TV"}
 
+    def _build(self):
+        """The bundle's build record, its APK, and whether they come from current-build.json. The older record counts
+        only when that file does not exist: one that is there but wrong is an error."""
+        current = self.bundle / CURRENT_BUILD
+        try:
+            text = current.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if current.is_symlink():
+                raise Error(CURRENT_BUILD + " is a link to a missing file.") from None
+            work = self.bundle / "work-session-2026-10-24/aerial-work"
+            # Python's own message for a missing file would put its full path on the page.
+            try:
+                record = json.loads((work / "active-build.json").read_text())
+            except (OSError, ValueError):
+                raise Error("No saved GlassOS build can be read from the bundle.") from None
+            apk = work / name(record["apk_file"])
+            if not apk.is_file():
+                raise Error("The saved GlassOS APK is missing from the bundle.")
+            return record, apk, False
+        except (OSError, ValueError):
+            raise Error(CURRENT_BUILD + " cannot be read.") from None
+        try:
+            value = json.loads(text)
+        except ValueError:
+            raise Error(CURRENT_BUILD + " is not valid JSON.") from None
+        record = build_record(value)
+        try:
+            apk = (self.bundle / record["apk_file"]).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            raise Error(f"The APK named in {CURRENT_BUILD} is missing.") from None
+        # Resolved first, so a link inside the bundle cannot lead out of it.
+        if not apk.is_relative_to(self.bundle) or not apk.is_file():
+            raise Error(CURRENT_BUILD + " is not valid: apk_file must be a file inside the bundle.")
+        return record, apk, True
+
+    def build_shown(self):
+        """What the page says "Update GlassOS" would install: {"version"}, {"error"}, or None without a bundle. Reads
+        only the record; update() checks the APK itself."""
+        if not self.bundle:
+            return None
+        try:
+            record = self._build()[0]
+            return {"version": str(record.get("version_name") or f"version code {record['version_code']}")}
+        except Error as e:
+            return {"error": str(e)}
+        except Exception:
+            return {"error": "No saved GlassOS build can be read from the bundle."}
+
     def update(self, id, log):
         if not self.bundle:
             raise Error("No verified build bundle is configured.")
-        work = self.bundle / "work-session-2026-10-24/aerial-work"
-        record = json.loads((work / "active-build.json").read_text())
-        apk = work / name(record["apk_file"])
+        record, apk, current = self._build()
         if digest(apk) != record["apk_sha256"]:
             raise Error("APK checksum mismatch; update refused.")
         signed = run([tool("apksigner"), "verify", "--print-certs", apk])
@@ -1141,8 +1215,16 @@ class Manager:
         badging = run([tool("aapt"), "dump", "badging", apk])
         if f"name='{PACKAGE}'" not in badging:
             raise Error("APK package is not GlassOS Aerial.")
+        built = re.search(r"(?m)^package: .*?versionCode='(\d+)' versionName='([^']*)'", badging)
+        # The page shows the current record's version name, so that has to be the APK's too.
+        if (
+            not built
+            or int(built.group(1)) != record["version_code"]
+            or (current and built.group(2) != record["version_name"])
+        ):
+            raise Error("APK version does not match its build record; update refused.")
+        version = built.group(2)
         d = self.device(id)
-        log("Saving the installed APK and available exported settings before updating…")
         installed = set(d.shell("pm", "list", "packages", "--user", "0").splitlines())
         paths = (
             d.shell("pm", "path", PACKAGE).splitlines()
@@ -1152,6 +1234,23 @@ class Manager:
         if paths:
             if len(paths) != 1 or not paths[0].startswith("package:"):
                 raise Error("Cannot safely archive this split APK installation.")
+            info = d.shell("dumpsys", "package", PACKAGE)
+            version_match = re.search(r"versionCode=(\d+)", info)
+            if not version_match:
+                raise Error("Could not read the GlassOS version on this TV; nothing was changed.")
+            code = int(version_match.group(1))
+            name_match = re.search(r"versionName=([^\s]+)", info)
+            tv_version = name_match.group(1) if name_match else "unknown"
+            if code > record["version_code"]:
+                raise Error(
+                    f"This TV has GlassOS {tv_version} (version code {code}), newer than the saved build, {version} "
+                    f"(version code {record['version_code']}). Downgrade refused; nothing was changed."
+                )
+            # A development build and its release can share a version code, so the names count too.
+            if code == record["version_code"] and tv_version == version:
+                log(f"This TV already has GlassOS {version}. Nothing was changed.")
+                return {"version": version, "updated": False}
+            log("Saving the installed APK and available exported settings before updating…")
             recovery = (
                 self.data / "recovery" / (time.strftime("%Y%m%d-%H%M%S") + "-" + id[:8])
             )
@@ -1162,13 +1261,6 @@ class Manager:
             if CERT not in old_cert.lower():
                 raise Error(
                     "Installed app uses a different signing key; no uninstall will be attempted."
-                )
-            info = d.shell("dumpsys", "package", PACKAGE)
-            version_match = re.search(r"versionCode=(\d+)", info)
-            code = int(version_match.group(1)) if version_match else 0
-            if code > record["version_code"]:
-                raise Error(
-                    "Installed version is newer than this bundle; downgrade refused."
                 )
             backup = (
                 self.backup(id, log, True)
@@ -1185,6 +1277,9 @@ class Manager:
             )
         if d.free() < apk.stat().st_size * 3 + RESERVE:
             raise Error("Too little free storage for a safe update.")
+        # Saving the backup takes a while, and the file may have been rebuilt since it was checked.
+        if digest(apk) != record["apk_sha256"]:
+            raise Error("The saved APK changed during the update; nothing was installed.")
         result = d.adb("install", "-r", str(apk), timeout=240)
         if "Success" not in result:
             raise Error("Install did not report success; no uninstall was attempted.")

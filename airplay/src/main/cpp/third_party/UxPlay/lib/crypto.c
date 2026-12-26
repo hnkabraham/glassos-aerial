@@ -19,6 +19,8 @@
  *
  *===================================================================
  * modified by fduncanh 2021-2022
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include "crypto.h"
@@ -28,7 +30,6 @@
 #include <openssl/rand.h>
 #include <openssl/pem.h>
 
-#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
@@ -45,34 +46,40 @@ struct aes_ctx_s {
     uint8_t block_offset;
 };
 
-uint8_t waste[AES_128_BLOCK_SIZE];
-
 // Common AES utilities
 
-void handle_error(const char* location) {
+/* GlassOS: reports the error and no longer ends the program: a sender chooses much of what comes here. Every function
+ * says whether it worked: int ones return 0 and -1 (unless noted), those that make something return NULL. They take a
+ * NULL context as one more failure, so that a caller may check only at the end. */
+static int handle_error(const char* location) {
     long error = ERR_get_error();
     const char* error_str = ERR_error_string(error, NULL);
     fprintf(stderr, "Crypto error at %s: %s\n", location, error_str);
-    exit(EXIT_FAILURE);
+    return -1;
 }
 
-aes_ctx_t *aes_init(const uint8_t *key, const uint8_t *iv, const EVP_CIPHER *type, aes_direction_t direction) {
+static void aes_destroy(aes_ctx_t *ctx);
+
+static aes_ctx_t *aes_init(const uint8_t *key, const uint8_t *iv, const EVP_CIPHER *type, aes_direction_t direction) {
     aes_ctx_t *ctx = malloc(sizeof(aes_ctx_t));
-    assert(ctx != NULL);
+    if (!ctx) {
+        return NULL;
+    }
     ctx->cipher_ctx = EVP_CIPHER_CTX_new();
-    assert(ctx->cipher_ctx != NULL);
+    if (!ctx->cipher_ctx) {
+        handle_error(__func__);
+        free(ctx);
+        return NULL;
+    }
 
     ctx->block_offset = 0;
     ctx->direction = direction;
 
-    if (direction == AES_ENCRYPT) {
-        if (!EVP_EncryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
-            handle_error(__func__);
-        }
-    } else {
-        if (!EVP_DecryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
-            handle_error(__func__);
-        }
+    if (!(direction == AES_ENCRYPT ? EVP_EncryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv) :
+          EVP_DecryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv))) {
+        handle_error(__func__);
+        aes_destroy(ctx);
+        return NULL;
     }
 
     memcpy(ctx->key, key, AES_128_BLOCK_SIZE);
@@ -81,59 +88,69 @@ aes_ctx_t *aes_init(const uint8_t *key, const uint8_t *iv, const EVP_CIPHER *typ
     return ctx;
 }
 
-void aes_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
+static int aes_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
+    if (!ctx || in_len < 0) {
+        return -1;
+    }
     int out_len_e = 0;
     if (!EVP_EncryptUpdate(ctx->cipher_ctx, out, &out_len_e, in, in_len)) {
-        handle_error(__func__);
+        return handle_error(__func__);
     }
     int out_len_f = in_len - out_len_e;
     if (!EVP_EncryptFinal_ex(ctx->cipher_ctx, out + out_len_e, &out_len_f)) {
-        handle_error(__func__);
+        return handle_error(__func__);
     }
-    assert(out_len_e + out_len_f <= in_len);
+    return 0;
 }
 
-void aes_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
+static int aes_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int in_len) {
+    if (!ctx || in_len < 0) {
+        return -1;
+    }
     int out_len_d = 0;
     if (!EVP_DecryptUpdate(ctx->cipher_ctx, out, &out_len_d, in, in_len)) {
-        handle_error(__func__);
+        return handle_error(__func__);
     }
     int out_len_f = in_len - out_len_d;
     if (!EVP_DecryptFinal_ex(ctx->cipher_ctx, out + out_len_d, &out_len_f)) {
-        handle_error(__func__);
+        return handle_error(__func__);
     }
-    assert(out_len_f + out_len_d <= in_len);
+    return 0;
 }
 
-void aes_destroy(aes_ctx_t *ctx) {
+static void aes_destroy(aes_ctx_t *ctx) {
     if (ctx) {
         EVP_CIPHER_CTX_free(ctx->cipher_ctx);
         free(ctx);
     }
 }
 
-void aes_reset(aes_ctx_t *ctx, const EVP_CIPHER *type, aes_direction_t direction) {
+static int aes_reset(aes_ctx_t *ctx, const EVP_CIPHER *type, aes_direction_t direction) {
+    if (!ctx) {
+        return -1;
+    }
     uint8_t key[AES_128_BLOCK_SIZE], iv[AES_128_BLOCK_SIZE]; 
     memcpy(key, ctx->key, AES_128_BLOCK_SIZE);
     memcpy(iv, ctx->iv, AES_128_BLOCK_SIZE);
 
     if (!EVP_CIPHER_CTX_reset(ctx->cipher_ctx)) {
-        handle_error(__func__);
+        return handle_error(__func__);
     }
 
     if (direction == AES_ENCRYPT) {
         if (!EVP_EncryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
-            handle_error(__func__);
+            return handle_error(__func__);
         }
     } else {
         if (!EVP_DecryptInit_ex(ctx->cipher_ctx, type, NULL, key, iv)) {
-            handle_error(__func__);
+            return handle_error(__func__);
         }
     }
 
     memcpy(ctx->key, key, AES_128_BLOCK_SIZE);
     memcpy(ctx->iv, iv, AES_128_BLOCK_SIZE);
     EVP_CIPHER_CTX_set_padding(ctx->cipher_ctx, 0);
+    return 0;
 }
 
 // AES CTR
@@ -142,23 +159,28 @@ aes_ctx_t *aes_ctr_init(const uint8_t *key, const uint8_t *iv) {
     return aes_init(key, iv, EVP_aes_128_ctr(), AES_ENCRYPT);
 }
 
-void aes_ctr_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
-    aes_encrypt(ctx, in, out, len);
+int aes_ctr_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+    if (aes_encrypt(ctx, in, out, len) < 0) {
+        return -1;
+    }
     ctx->block_offset = (ctx->block_offset + len) % AES_128_BLOCK_SIZE;
+    return 0;
 }
 
-void aes_ctr_start_fresh_block(aes_ctx_t *ctx) {
+int aes_ctr_start_fresh_block(aes_ctx_t *ctx) {
     // Is there a better way to do this?
-    if (ctx->block_offset == 0) return;
-    aes_ctr_encrypt(ctx, waste, waste, AES_128_BLOCK_SIZE - ctx->block_offset);
+    uint8_t waste[AES_128_BLOCK_SIZE] = {0};
+    if (!ctx) return -1;
+    if (ctx->block_offset == 0) return 0;
+    return aes_ctr_encrypt(ctx, waste, waste, AES_128_BLOCK_SIZE - ctx->block_offset);
 }
 
-void aes_ctr_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
-    aes_encrypt(ctx, in, out, len);
+int aes_ctr_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+    return aes_encrypt(ctx, in, out, len);
 }
 
-void aes_ctr_reset(aes_ctx_t *ctx) {
-    aes_reset(ctx, EVP_aes_128_ctr(), AES_ENCRYPT);
+int aes_ctr_reset(aes_ctx_t *ctx) {
+    return aes_reset(ctx, EVP_aes_128_ctr(), AES_ENCRYPT);
 }
 
 void aes_ctr_destroy(aes_ctx_t *ctx) {
@@ -171,18 +193,19 @@ aes_ctx_t *aes_cbc_init(const uint8_t *key, const uint8_t *iv, aes_direction_t d
     return aes_init(key, iv, EVP_aes_128_cbc(), direction);
 }
 
-void aes_cbc_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
-    assert(ctx->direction == AES_ENCRYPT);
-    aes_encrypt(ctx, in, out, len);
+int aes_cbc_encrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+    if (!ctx || ctx->direction != AES_ENCRYPT) return -1;
+    return aes_encrypt(ctx, in, out, len);
 }
 
-void aes_cbc_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
-    assert(ctx->direction == AES_DECRYPT);
-    aes_decrypt(ctx, in, out, len);
+int aes_cbc_decrypt(aes_ctx_t *ctx, const uint8_t *in, uint8_t *out, int len) {
+    if (!ctx || ctx->direction != AES_DECRYPT) return -1;
+    return aes_decrypt(ctx, in, out, len);
 }
 
-void aes_cbc_reset(aes_ctx_t *ctx) {
-    aes_reset(ctx, EVP_aes_128_cbc(), ctx->direction);
+int aes_cbc_reset(aes_ctx_t *ctx) {
+    if (!ctx) return -1;
+    return aes_reset(ctx, EVP_aes_128_cbc(), ctx->direction);
 }
 
 void aes_cbc_destroy(aes_ctx_t *ctx) {
@@ -198,17 +221,15 @@ struct x25519_key_s {
 x25519_key_t *x25519_key_generate(void) {
 
     x25519_key_t *key = (x25519_key_t *) calloc(1, sizeof(x25519_key_t));
-    assert(key);
+    if (!key) {
+        return NULL;
+    }
 
     EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
-    if (!pctx) {
+    if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 || EVP_PKEY_keygen(pctx, &key->pkey) <= 0) {
         handle_error(__func__);
-    }
-    if (!EVP_PKEY_keygen_init(pctx)) {
-        handle_error(__func__);
-    }
-    if (!EVP_PKEY_keygen(pctx, &key->pkey)) {
-        handle_error(__func__);
+        x25519_key_destroy(key);
+        key = NULL;
     }
     EVP_PKEY_CTX_free(pctx);
 
@@ -218,21 +239,25 @@ x25519_key_t *x25519_key_generate(void) {
 x25519_key_t *x25519_key_from_raw(const unsigned char data[X25519_KEY_SIZE]) {
 
     x25519_key_t *key = (x25519_key_t *) calloc(1, sizeof(x25519_key_t));
-    assert(key);
+    if (!key) {
+        return NULL;
+    }
 
     key->pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, data, X25519_KEY_SIZE);
     if (!key->pkey) {
         handle_error(__func__);
+        free(key);
+        return NULL;
     }
 
     return key;
 }
 
-void x25519_key_get_raw(unsigned char data[X25519_KEY_SIZE], const x25519_key_t *key) {
-    assert(key);
-    if (!EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {X25519_KEY_SIZE})) {
-        handle_error(__func__);
+int x25519_key_get_raw(unsigned char data[X25519_KEY_SIZE], const x25519_key_t *key) {
+    if (!key || !EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {X25519_KEY_SIZE})) {
+        return handle_error(__func__);
     }
+    return 0;
 }
 
 void x25519_key_destroy(x25519_key_t *key) {
@@ -242,26 +267,22 @@ void x25519_key_destroy(x25519_key_t *key) {
     }
 }
 
-void x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
+/* GlassOS: also fails for a key of theirs that gives everybody the same secret, zero (one of low order) */
+int x25519_derive_secret(unsigned char secret[X25519_KEY_SIZE], const x25519_key_t *ours, const x25519_key_t *theirs) {
     EVP_PKEY_CTX *pctx;
+    int ret = 0;
 
-    assert(ours);
-    assert(theirs);
+    if (!ours || !theirs) {
+        return -1;
+    }
 
     pctx = EVP_PKEY_CTX_new(ours->pkey, NULL);
-    if (!pctx) {
-        handle_error(__func__);
-    }
-    if (!EVP_PKEY_derive_init(pctx)) {
-        handle_error(__func__);
-    }
-    if (!EVP_PKEY_derive_set_peer(pctx, theirs->pkey)) {
-        handle_error(__func__);
-    }
-    if (!EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE})) {
-        handle_error(__func__);
+    if (!pctx || EVP_PKEY_derive_init(pctx) <= 0 || EVP_PKEY_derive_set_peer(pctx, theirs->pkey) <= 0 ||
+        EVP_PKEY_derive(pctx, secret, &(size_t) {X25519_KEY_SIZE}) <= 0) {
+        ret = handle_error(__func__);
     }
     EVP_PKEY_CTX_free(pctx);
+    return ret;
 }
 
 // GCM AES 128
@@ -275,58 +296,48 @@ int gcm_encrypt(const unsigned char *plaintext, int plaintext_len, unsigned char
     
     int ciphertext_len = 0;
 
-    if(!(ctx = EVP_CIPHER_CTX_new()))
-      handle_error(__func__);
-
-    if(1 != EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL))
-        handle_error(__func__);
-
-    if(1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL))
-        handle_error(__func__);
-
-    if(1 != EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv))
-        handle_error(__func__);
-
-    if(1 != EVP_EncryptUpdate(ctx, ciphertext, &len, plaintext, plaintext_len))
-        handle_error(__func__);
+    /* GlassOS: returns -1 if any of this fails */
+    if(!(ctx = EVP_CIPHER_CTX_new()) ||
+       1 != EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) ||
+       1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL) ||
+       1 != EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) ||
+       1 != EVP_EncryptUpdate(ctx, ciphertext, &len, plaintext, plaintext_len))
+        goto failed;
     ciphertext_len = len;
 
     if(1 != EVP_EncryptFinal_ex(ctx, ciphertext + len, &len))
-        handle_error(__func__);
+        goto failed;
     ciphertext_len += len;
 
     if(1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag))
-        handle_error(__func__);
+        goto failed;
 
     EVP_CIPHER_CTX_free(ctx);
 
     return ciphertext_len;
+
+ failed:
+    EVP_CIPHER_CTX_free(ctx);
+    return handle_error(__func__);
 }
 
 int gcm_decrypt(unsigned char *ciphertext, int ciphertext_len, unsigned char *plaintext,
                 unsigned char *key, unsigned char *iv, unsigned char *tag)
 {
     EVP_CIPHER_CTX *ctx = NULL;
-
-    if(!(ctx = EVP_CIPHER_CTX_new()))
-        handle_error(__func__);
-
-    if(!EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL))
-        handle_error(__func__);
-
-    if(!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL))
-        handle_error(__func__);
-
-    if(!EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv))
-        handle_error(__func__);
-
     int len = 0;
-    if(!EVP_DecryptUpdate(ctx, plaintext, &len, ciphertext, ciphertext_len))
-        handle_error(__func__);
-    int plaintext_len = len;
 
-    if(!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag))
-        handle_error(__func__);
+    /* GlassOS: returns -1 if any of this fails, as when the tag is wrong */
+    if(!(ctx = EVP_CIPHER_CTX_new()) ||
+       !EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) ||
+       !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 16, NULL) ||
+       !EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) ||
+       !EVP_DecryptUpdate(ctx, plaintext, &len, ciphertext, ciphertext_len) ||
+       !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag)) {
+        EVP_CIPHER_CTX_free(ctx);
+        return handle_error(__func__);
+    }
+    int plaintext_len = len;
 
     int ret = EVP_DecryptFinal_ex(ctx, plaintext + len, &len);
 
@@ -358,8 +369,10 @@ ed25519_key_t *ed25519_key_generate(const char *device_id, const char *keyfile, 
     *result = 0;
 
     ed25519_key_t *key = (ed25519_key_t *) calloc(1, sizeof(ed25519_key_t));
-    assert(key);
-   
+    if (!key) {
+        return NULL;
+    }
+
     if (use_keyfile) {
         file = fopen(keyfile, "r");
         if (file) {
@@ -380,24 +393,19 @@ ed25519_key_t *ed25519_key_generate(const char *device_id, const char *keyfile, 
         sha_ctx_t *ctx = sha_init();
         sha_update(ctx, (const unsigned char *) salt, (unsigned int) strlen(salt));
         sha_update(ctx, (const unsigned char *) device_id, (unsigned int) strlen(device_id));
-        sha_final(ctx, hash, NULL);
+        if (!sha_final(ctx, hash, NULL)) {
+            key->pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const unsigned char *) hash, ED25519_KEY_SIZE);
+        }
         sha_destroy(ctx);
-        key->pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const unsigned char *) hash, ED25519_KEY_SIZE);
     }
 
     if (new_pk) {
         pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
-        if (!pctx) {
-            handle_error(__func__);
-        }
-        if (!EVP_PKEY_keygen_init(pctx)) {
-            handle_error(__func__);
-        }
-        if (!EVP_PKEY_keygen(pctx, &key->pkey)) {
-            handle_error(__func__);
+        if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 || EVP_PKEY_keygen(pctx, &key->pkey) <= 0) {
+            key->pkey = NULL;
         }
         EVP_PKEY_CTX_free(pctx);
-        if (use_keyfile) {
+        if (key->pkey && use_keyfile) {
             file = fopen(keyfile, "w");
             if (file) {
                 bp = BIO_new_fp(file, BIO_NOCLOSE);
@@ -408,83 +416,90 @@ ed25519_key_t *ed25519_key_generate(const char *device_id, const char *keyfile, 
             }
         }
     }
+    if (!key->pkey) {
+        handle_error(__func__);
+        free(key);
+        return NULL;
+    }
     return key;
 }
 
 ed25519_key_t *ed25519_key_from_raw(const unsigned char data[ED25519_KEY_SIZE]) {
 
     ed25519_key_t *key =  (ed25519_key_t *) calloc(1, sizeof(ed25519_key_t));
-    assert(key);
+    if (!key) {
+        return NULL;
+    }
 
     key->pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, data, ED25519_KEY_SIZE);
     if (!key->pkey) {
         handle_error(__func__);
+        free(key);
+        return NULL;
     }
 
     return key;
 }
 
-void ed25519_key_get_raw(unsigned char data[ED25519_KEY_SIZE], const ed25519_key_t *key) {
-    assert(key);
-    if (!EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {ED25519_KEY_SIZE})) {
-        handle_error(__func__);
+int ed25519_key_get_raw(unsigned char data[ED25519_KEY_SIZE], const ed25519_key_t *key) {
+    if (!key || !EVP_PKEY_get_raw_public_key(key->pkey, data, &(size_t) {ED25519_KEY_SIZE})) {
+        return handle_error(__func__);
     }
+    return 0;
 }
 
 ed25519_key_t *ed25519_key_copy(const ed25519_key_t *key) {
-    assert(key);
+    if (!key) {
+        return NULL;
+    }
 
     ed25519_key_t *new_key = (ed25519_key_t *) calloc(1, sizeof(ed25519_key_t));
-    assert(new_key);
+    if (!new_key) {
+        return NULL;
+    }
 
-    new_key->pkey = key->pkey;
     if (!EVP_PKEY_up_ref(key->pkey)) {
         handle_error(__func__);
+        free(new_key);
+        return NULL;
     }
+    new_key->pkey = key->pkey;
 
     return new_key;
 }
 
-void ed25519_sign(unsigned char *signature, size_t signature_len,
+int ed25519_sign(unsigned char *signature, size_t signature_len,
                   const unsigned char *data, size_t data_len,
                   const ed25519_key_t *key)
 {
+    int ret = 0;
     EVP_MD_CTX *mctx = EVP_MD_CTX_new();
-    if (!mctx) {
-        handle_error(__func__);
-    }
-
-    if (!EVP_DigestSignInit(mctx, NULL, NULL, NULL, key->pkey)) {
-        handle_error(__func__);
-    }
-    if (!EVP_DigestSign(mctx, signature, &signature_len, data, data_len)) {
-        handle_error(__func__);
+    if (!mctx || !key || EVP_DigestSignInit(mctx, NULL, NULL, NULL, key->pkey) <= 0 ||
+        EVP_DigestSign(mctx, signature, &signature_len, data, data_len) <= 0) {
+        ret = handle_error(__func__);
     }
 
     EVP_MD_CTX_free(mctx);
+    return ret;
 }
 
+/* GlassOS: returns 1 for a valid signature, otherwise 0, also when it could not be checked */
 int ed25519_verify(const unsigned char *signature, size_t signature_len,
                    const unsigned char *data, size_t data_len,
                    const ed25519_key_t *key)
 {
+    int ret = -1;
     EVP_MD_CTX *mctx = EVP_MD_CTX_new();
-    if (!mctx) {
-        handle_error(__func__);
+    if (mctx && key && EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, key->pkey) > 0) {
+        ret = EVP_DigestVerify(mctx, signature, signature_len, data, data_len);
     }
-
-    if (!EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, key->pkey)) {
-        handle_error(__func__);
-    }
-
-    int ret = EVP_DigestVerify(mctx, signature, signature_len, data, data_len);
     if (ret < 0) {
         handle_error(__func__);
     }
 
     EVP_MD_CTX_free(mctx);
 
-    return ret;
+    return ret == 1;
 }
 
 void ed25519_key_destroy(ed25519_key_t *key) {
@@ -500,37 +515,57 @@ void ed25519_key_destroy(ed25519_key_t *key) {
 
 struct sha_ctx_s {
     EVP_MD_CTX *digest_ctx;
+    bool failed;
 };
 
 sha_ctx_t *sha_init() {
     sha_ctx_t *ctx = (sha_ctx_t *) calloc(1, sizeof(sha_ctx_t));
-    assert(ctx != NULL);
+    if (!ctx) {
+        return NULL;
+    }
     ctx->digest_ctx = EVP_MD_CTX_new();
-    assert(ctx->digest_ctx != NULL);
 
-    if (!EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL)) {
+    if (!ctx->digest_ctx || !EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL)) {
         handle_error(__func__);
+        sha_destroy(ctx);
+        return NULL;
     }
     return ctx;
 }
 
-void sha_update(sha_ctx_t *ctx, const uint8_t *in, int len) {
-    if (!EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
-        handle_error(__func__);
+/* GlassOS: a failed update makes the final one fail too, so that callers need to check only that */
+int sha_update(sha_ctx_t *ctx, const uint8_t *in, int len) {
+    if (!ctx) {
+        return -1;
     }
+    if (len < 0 || !EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
+        ctx->failed = true;
+        return handle_error(__func__);
+    }
+    return 0;
 }
 
-void sha_final(sha_ctx_t *ctx, uint8_t *out, unsigned int *len) {
+int sha_final(sha_ctx_t *ctx, uint8_t *out, unsigned int *len) {
+    if (!ctx || ctx->failed) {
+        return -1;
+    }
     if (!EVP_DigestFinal_ex(ctx->digest_ctx, out, len)) {
-        handle_error(__func__);
+        return handle_error(__func__);
     }
+    return 0;
 }
 
-void sha_reset(sha_ctx_t *ctx) {
+int sha_reset(sha_ctx_t *ctx) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->failed = false;
     if (!EVP_MD_CTX_reset(ctx->digest_ctx) ||
         !EVP_DigestInit_ex(ctx->digest_ctx, EVP_sha512(), NULL)) {
-        handle_error(__func__);
+        ctx->failed = true;
+        return handle_error(__func__);
     }
+    return 0;
 }
 
 void sha_destroy(sha_ctx_t *ctx) {
@@ -543,38 +578,57 @@ void sha_destroy(sha_ctx_t *ctx) {
 //MD5
 struct md5_ctx_s {
     EVP_MD_CTX *digest_ctx;
+    bool failed;
 };
 
 md5_ctx_t *md5_init() {
     md5_ctx_t *ctx = (md5_ctx_t *) calloc(1, sizeof(md5_ctx_t));
-    assert(ctx != NULL);
+    if (!ctx) {
+        return NULL;
+    }
     ctx->digest_ctx = EVP_MD_CTX_new();
-    assert(ctx->digest_ctx != NULL);
 
-    if (!EVP_DigestInit_ex(ctx->digest_ctx, EVP_md5(), NULL)) {
+    if (!ctx->digest_ctx || !EVP_DigestInit_ex(ctx->digest_ctx, EVP_md5(), NULL)) {
         handle_error(__func__);
+        md5_destroy(ctx);
+        return NULL;
     }
     return ctx;
 }
 
-void md5_update(md5_ctx_t *ctx, const uint8_t *in, int len) {
-    if (!EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
-        handle_error(__func__);
+/* GlassOS: a failed update makes the final one fail too, so that callers need to check only that */
+int md5_update(md5_ctx_t *ctx, const uint8_t *in, int len) {
+    if (!ctx) {
+        return -1;
     }
+    if (len < 0 || !EVP_DigestUpdate(ctx->digest_ctx, in, len)) {
+        ctx->failed = true;
+        return handle_error(__func__);
+    }
+    return 0;
 }
 
-void md5_final(md5_ctx_t *ctx, uint8_t *out, unsigned int *len) {
+int md5_final(md5_ctx_t *ctx, uint8_t *out, unsigned int *len) {
+    if (!ctx || ctx->failed) {
+        return -1;
+    }
     if (!EVP_DigestFinal_ex(ctx->digest_ctx, out, len)) {
-        handle_error(__func__);
+        return handle_error(__func__);
     }
+    return 0;
 }
 
-void md5_reset(md5_ctx_t *ctx) {
+int md5_reset(md5_ctx_t *ctx) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->failed = false;
     if (!EVP_MD_CTX_reset(ctx->digest_ctx) ||
         !EVP_DigestInit_ex(ctx->digest_ctx, EVP_md5(), NULL)) {
-
-        handle_error(__func__);
+        ctx->failed = true;
+        return handle_error(__func__);
     }
+    return 0;
 }
 
 void md5_destroy(md5_ctx_t *ctx) {
@@ -590,9 +644,12 @@ char *get_md5(char *string) {
     md5_ctx_t *ctx = NULL;
     ctx = md5_init();
     md5_update(ctx, (const unsigned char *) string, strlen(string));
-    md5_final(ctx, hash, NULL);
+    int ret = md5_final(ctx, hash, NULL);
     md5_destroy(ctx);
     ctx = NULL;
+    if (ret < 0) {
+        return NULL;
+    }
     char *result_str = utils_hex_to_string(hash, MD5_DIGEST_LENGTH);
     return result_str;   //must free result_str after use
 }
@@ -604,23 +661,10 @@ int get_random_bytes(unsigned char *buf, int num) {
 void pk_to_base64(const unsigned char *pk, int pk_len, char *pk_base64, int len) {
     memset(pk_base64, 0, len);
     int len64 = (4 * (pk_len /3)) + (pk_len % 3 ? 4 : 0);
-    
-    assert (len > len64);
-    
-    BIO *b64 = BIO_new(BIO_f_base64());
-    BIO *bio = BIO_new(BIO_s_mem());
-    BUF_MEM *bufferPtr = NULL;
 
-
-    bio = BIO_push(b64, bio);
-  
-    BIO_set_flags(bio, BIO_FLAGS_BASE64_NO_NL);
-    BIO_write(bio, pk, pk_len);
-    BIO_flush(bio);
-
-    BIO_get_mem_ptr(bio, &bufferPtr);
-    BIO_set_close(bio, BIO_NOCLOSE);
-    BIO_free_all(bio);
-    memcpy(pk_base64,(*bufferPtr).data, len64);
+    /* GlassOS: the same text without a BIO, whose buffer was never freed; it adds the final null */
+    if (len > len64) {
+        EVP_EncodeBlock((unsigned char *) pk_base64, pk, pk_len);
+    }
 }
   

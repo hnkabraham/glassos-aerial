@@ -79,8 +79,11 @@ derive_key_internal(pairing_session_t *session, const unsigned char *salt, unsig
     sha_ctx_t *ctx = sha_init();
     sha_update(ctx, salt, saltlen);
     sha_update(ctx, session->ecdh_secret, X25519_KEY_SIZE);
-    sha_final(ctx, hash, NULL);
+    int ret = sha_final(ctx, hash, NULL);
     sha_destroy(ctx);
+    if (ret < 0) {
+        return -1;
+    }
 
     memcpy(key, hash, keylen);
     return 0;
@@ -96,15 +99,20 @@ pairing_init_generate(const char *device_id, const char *keyfile, int *result)
     }
 
     pairing->ed = ed25519_key_generate(device_id, keyfile, result);
+    if (!pairing->ed) {
+        free(pairing);
+        return NULL;
+    }
 
     return pairing;
 }
 
-void
+/* GlassOS: returns 0, or -1 if there is no key to give */
+int
 pairing_get_public_key(pairing_t *pairing, unsigned char public_key[ED25519_KEY_SIZE])
 {
     assert(pairing);
-    ed25519_key_get_raw(public_key, pairing->ed);
+    return ed25519_key_get_raw(public_key, pairing->ed);
 }
 
 int
@@ -133,6 +141,10 @@ pairing_session_init(pairing_t *pairing)
     }
 
     session->ed_ours = ed25519_key_copy(pairing->ed);
+    if (!session->ed_ours) {
+        free(session);
+        return NULL;
+    }
 
     session->status = STATUS_INITIAL;
     session->srp = NULL;
@@ -170,12 +182,23 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
         return -1;
     }
 
+    /* GlassOS: the keys of an earlier handshake go first, and a key of theirs that is not one ends this handshake */
+    x25519_key_destroy(session->ecdh_theirs);
+    ed25519_key_destroy(session->ed_theirs);
+    x25519_key_destroy(session->ecdh_ours);
+    memset(session->ecdh_secret, 0, sizeof(session->ecdh_secret));
+    session->status = STATUS_SETUP;
+
     session->ecdh_theirs = x25519_key_from_raw(ecdh_key);
     session->ed_theirs = ed25519_key_from_raw(ed_key);
 
     session->ecdh_ours = x25519_key_generate();
 
-    x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs);
+    if (!session->ed_theirs ||
+        x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs) < 0) {
+        memset(session->ecdh_secret, 0, sizeof(session->ecdh_secret));
+        return -2;
+    }
 
     session->status = STATUS_HANDSHAKE;
     return 0;
@@ -190,9 +213,7 @@ pairing_session_get_public_key(pairing_session_t *session, unsigned char ecdh_ke
         return -1;
     }
 
-    x25519_key_get_raw(ecdh_key, session->ecdh_ours);
-
-    return 0;
+    return x25519_key_get_raw(ecdh_key, session->ecdh_ours);
 }
 
 
@@ -209,11 +230,16 @@ pairing_session_make_nonce(pairing_session_t *session, uint64_t *local_time, con
     sha_ctx_t *ctx = sha_init();
     sha_update(ctx, (const unsigned char *) local_time, sizeof(uint64_t));
     sha_update(ctx, (const unsigned char *) client_data, strlen(client_data));
-    sha_update(ctx, (const unsigned char *) session->ed_ours, ED25519_KEY_SIZE);
-    sha_final(ctx, hash, NULL);
+    /* GlassOS: random bytes; this hashed 32 bytes of memory from the address of a key wrapper of 8 */
+    unsigned char random[ED25519_KEY_SIZE] = {0};
+    int ret = get_random_bytes(random, sizeof(random)) == 1 ? 0 : -3;
+    sha_update(ctx, random, sizeof(random));
+    if (sha_final(ctx, hash, NULL) < 0) {
+        ret = -3;
+    }
     sha_destroy(ctx);
     memcpy(nonce, hash, len);
-    return 0;
+    return ret;
 }  
 
 static
@@ -245,11 +271,14 @@ char *get_token(char **cursor, char *token_name, char start_char, char end_char)
 bool
 pairing_digest_verify(const char *method, const char * authorization, const char *password) {
   /* RFC 2617 HTTP md5 Digest password authentication */
+    /* GlassOS: false, not a crash, when a part is missing or memory runs out */
+    if (!method || !authorization || !password) {
+        return false;
+    }
     size_t authlen = strlen(authorization);
     char *sentence = (char *) malloc(authlen + 1);
     if (!sentence) {
-        printf("Memory allocation failure (sentence)\n");
-        exit(1);
+        return false;
     }
     memcpy(sentence, authorization, authlen);
     *(sentence + authlen) = '\0';
@@ -267,7 +296,10 @@ pairing_digest_verify(const char *method, const char * authorization, const char
     const char *mthd = method;
     int len = 0;
     char *raw = NULL;
-    bool authenticated;
+    char *hash1 = NULL;
+    char *hash2 = NULL;
+    char *result = NULL;
+    bool authenticated = false;
 
 #ifdef test_digest
     char testauth[] = "Digest username=\"Mufasa\","
@@ -310,19 +342,22 @@ pairing_digest_verify(const char *method, const char * authorization, const char
 
 #endif
     
+    if (!username || !realm || !nonce || !uri || !response || (qop && (!nc || !cnonce))) {
+        goto finished;
+    }
+
     /* H1 = H(username : realm : password ) */
     len = strlen(username) + strlen(realm) + strlen(pwd) + 3;
     raw = (char *) calloc(len, sizeof(char));
     if (!raw) {
-        printf("Memory allocation failure (raw)\n");
-        exit(1);
+        goto finished;
     }
     strcat(raw, username);
     strcat(raw, ":");
     strcat(raw, realm);
     strcat(raw, ":");
     strcat(raw, pwd);   
-    char *hash1 = get_md5(raw);
+    hash1 = get_md5(raw);
     free (raw);    
     
 #ifdef test_digest
@@ -333,14 +368,16 @@ pairing_digest_verify(const char *method, const char * authorization, const char
     len = strlen(mthd) + strlen(uri) + 2;
     raw  = (char *) calloc(len, sizeof(char));
     if (!raw) {
-        printf("Memory allocation failure (raw)\n");
-        exit(1);
+        goto finished;
     }
     strcat(raw, mthd);
     strcat(raw, ":");
     strcat(raw, uri);
-    char *hash2 = get_md5(raw);
+    hash2 = get_md5(raw);
     free (raw);
+    if (!hash1 || !hash2) {
+        goto finished;
+    }
 
 #ifdef test_digest
     printf("hash2: should be %s, was:  %s\n", HA2, hash2);
@@ -353,8 +390,7 @@ pairing_digest_verify(const char *method, const char * authorization, const char
     }
     raw = (char *) calloc(len, sizeof(char));
     if (!raw) {
-        printf("Memory allocation failure (raw)\n");
-        exit(1);
+        goto finished;
     }
     strncat(raw, hash1, len - strlen(raw) - 1);
     strncat(raw, ":", len - strlen(raw) - 1);
@@ -369,16 +405,17 @@ pairing_digest_verify(const char *method, const char * authorization, const char
         strncat(raw, ":", len - strlen(raw) - 1);  
     }
     strncat(raw, hash2, len - strlen(raw) - 1);
-    free (hash1);
-    free (hash2);
-    char *result = get_md5(raw);
+    result = get_md5(raw);
     free (raw);
-    authenticated = (strcmp(result,response) ? false : true);
+    authenticated = (result && !strcmp(result,response));
 
 #ifdef test_digest
     printf("result: should be %s, was:  %s, authenticated is %s\n", response, result, (authenticated ? "true" : "false"));
 #endif
 
+ finished:
+    free (hash1);
+    free (hash2);
     free (result);
     free(sentence);
 
@@ -404,20 +441,23 @@ pairing_session_get_signature(pairing_session_t *session, unsigned char signatur
     }
 
     /* First sign the public ECDH keys of both parties */
-    x25519_key_get_raw(sig_msg, session->ecdh_ours);
-    x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_theirs);
-
-    ed25519_sign(signature, PAIRING_SIG_SIZE, sig_msg, PAIRING_SIG_SIZE, session->ed_ours);
+    if (x25519_key_get_raw(sig_msg, session->ecdh_ours) < 0 ||
+        x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_theirs) < 0 ||
+        ed25519_sign(signature, PAIRING_SIG_SIZE, sig_msg, PAIRING_SIG_SIZE, session->ed_ours) < 0) {
+        return -2;
+    }
 
     /* Then encrypt the result with keys derived from the shared secret */
-    derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key));
-    derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv));
+    if (derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key)) < 0 ||
+        derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv)) < 0) {
+        return -2;
+    }
 
     aes_ctx = aes_ctr_init(key, iv);
-    aes_ctr_encrypt(aes_ctx, signature, signature, PAIRING_SIG_SIZE);
+    int ret = aes_ctr_encrypt(aes_ctx, signature, signature, PAIRING_SIG_SIZE);
     aes_ctr_destroy(aes_ctx);
 
-    return 0;
+    return ret < 0 ? -2 : 0;
 }
 
 int
@@ -436,18 +476,27 @@ pairing_session_finish(pairing_session_t *session, const unsigned char signature
     }
 
     /* First decrypt the signature with keys derived from the shared secret */
-    derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key));
-    derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv));
+    if (derive_key_internal(session, (const unsigned char *) SALT_KEY, strlen(SALT_KEY), key, sizeof(key)) < 0 ||
+        derive_key_internal(session, (const unsigned char *) SALT_IV, strlen(SALT_IV), iv, sizeof(iv)) < 0) {
+        return -2;
+    }
 
     aes_ctx = aes_ctr_init(key, iv);
     /* One fake round for the initial handshake encryption */
-    aes_ctr_encrypt(aes_ctx, sig_buffer, sig_buffer, PAIRING_SIG_SIZE);
-    aes_ctr_encrypt(aes_ctx, signature, sig_buffer, PAIRING_SIG_SIZE);
+    int ret = aes_ctr_encrypt(aes_ctx, sig_buffer, sig_buffer, PAIRING_SIG_SIZE);
+    if (ret == 0) {
+        ret = aes_ctr_encrypt(aes_ctx, signature, sig_buffer, PAIRING_SIG_SIZE);
+    }
     aes_ctr_destroy(aes_ctx);
+    if (ret < 0) {
+        return -2;
+    }
 
     /* Then verify the signature with public ECDH keys of both parties */
-    x25519_key_get_raw(sig_msg, session->ecdh_theirs);
-    x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_ours);
+    if (x25519_key_get_raw(sig_msg, session->ecdh_theirs) < 0 ||
+        x25519_key_get_raw(sig_msg + X25519_KEY_SIZE, session->ecdh_ours) < 0) {
+        return -2;
+    }
 
     if (!ed25519_verify(sig_buffer, PAIRING_SIG_SIZE, sig_msg, PAIRING_SIG_SIZE, session->ed_theirs)) {
         return -2;
@@ -517,8 +566,10 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
         return -2;
     }
 
-    get_random_bytes(session->srp->private_key, SRP_PRIVATE_KEY_SIZE);
-    
+    if (get_random_bytes(session->srp->private_key, SRP_PRIVATE_KEY_SIZE) < 1) {
+        return -4;
+    }
+
     const unsigned char *srp_b = session->srp->private_key;
     unsigned char * srp_B = NULL;
     unsigned char * srp_s = NULL;
@@ -532,12 +583,17 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
                                        (const unsigned char **) &srp_s, &len_s,
                                        (const unsigned char **) &srp_v, &len_v,
                                        NULL, NULL);
-    if (len_s != SRP_SALT_SIZE || len_v != SRP_VERIFIER_SIZE) {
+    /* GlassOS: both now always have their full length, see srp_create_salted_verification_key */
+    if (!srp_s || !srp_v || len_s != SRP_SALT_SIZE || len_v != SRP_VERIFIER_SIZE) {
+        free (srp_s);
+        free (srp_v);
         return -3;
     }
 
     memcpy(session->srp->salt, srp_s, SRP_SALT_SIZE);
     memcpy(session->srp->verifier, srp_v, SRP_VERIFIER_SIZE);
+    free (srp_s);
+    srp_s = NULL;
 
     *salt = (char *) session->srp->salt;
     *len_salt = len_s;
@@ -547,7 +603,12 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
                                     srp_b, len_b,
                                     (const unsigned char **) &srp_B, &len_B,
                                     NULL, NULL, 1);
+    free (srp_v);
+    if (!srp_B) {
+        return -5;
+    }
 
+    /* GlassOS: the caller must free pk */
     *pk = (char *) srp_B;
     *len_pk = len_B;
 
@@ -558,6 +619,9 @@ int
 srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigned char *A,
                     int len_A, unsigned char *proof, int client_proof_len, int proof_len) {
     int authenticated  = 0;
+    if (!session->srp) {
+        return -1;
+    }
     const unsigned char *B =  NULL;
     const unsigned char *b = session->srp->private_key;
     int len_b = SRP_PRIVATE_KEY_SIZE;
@@ -590,6 +654,7 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
     }
     session_key = srp_verifier_get_session_key(verifier, &len_K);
     if (len_K != SRP_SESSION_KEY_SIZE) {
+        srp_verifier_delete(verifier);
         return -2;
     }
     memcpy(session->srp->session_key, session_key, len_K);
@@ -603,13 +668,16 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
     unsigned char aesKey[16] = {0}, aesIV[16] = {0};
     unsigned char hash[SHA512_DIGEST_LENGTH] = {0};
     unsigned char pk[ED25519_KEY_SIZE] = {0};
+    if (!session->srp) {
+        return -1;
+    }
     /* decrypt client epk to get client pk, authenticate with auth_tag*/ 
 
     const char *salt = "Pair-Setup-AES-Key";
     sha_ctx_t *ctx = sha_init();
     sha_update(ctx, (const unsigned char *) salt, strlen(salt));
     sha_update(ctx, session->srp->session_key, SRP_SESSION_KEY_SIZE);
-    sha_final(ctx, hash, NULL);
+    int ret = sha_final(ctx, hash, NULL);
     sha_destroy(ctx);
     memcpy(aesKey, hash, 16);
 
@@ -617,7 +685,9 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
     ctx = sha_init();
     sha_update(ctx, (const unsigned char *) salt, strlen(salt));
     sha_update(ctx, session->srp->session_key, SRP_SESSION_KEY_SIZE);
-    sha_final(ctx, hash, NULL);
+    if (sha_final(ctx, hash, NULL) < 0) {
+        ret = -1;
+    }
     sha_destroy(ctx);
     memcpy(aesIV, hash, 16);
     aesIV[15]++;
@@ -626,11 +696,15 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
     free(session->srp);
     session->srp = NULL;
 
+    if (ret < 0) {
+        return -1;
+    }
+
     /* decrypt client epk to authenticate client using auth_tag */
     int pk_len_client  = gcm_decrypt(epk, ED25519_KEY_SIZE, pk, aesKey, aesIV, auth_tag);
-    if (pk_len_client <= 0) {
+    if (pk_len_client != ED25519_KEY_SIZE) {
        /* authentication failed */
-         return pk_len_client;
+         return -1;
     }
 
     /* success, from server viewpoint */
@@ -638,7 +712,9 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
     session->pair_setup = true;
 
     /* encrypt server epk so client can also authenticate server using auth_tag */
-    pairing_get_public_key(pairing, pk);
+    if (pairing_get_public_key(pairing, pk) < 0) {
+        return -1;
+    }
 
     /* encryption  needs this previously undocumented additional "nonce" */
     aesIV[15]++;
@@ -651,7 +727,9 @@ void get_pairing_session_client_data(pairing_session_t *session, char **username
     *username = session->username;
     if (session->pair_setup) {
       *client_pk64 = (char *) calloc(len64, sizeof(char));
+      if (*client_pk64) {
         pk_to_base64(session->client_pk, ED25519_KEY_SIZE, *client_pk64, len64);
+      }
     } else {
         *client_pk64 = NULL;
     }
@@ -660,5 +738,7 @@ void get_pairing_session_client_data(pairing_session_t *session, char **username
 void ed25519_pk_to_base64(const unsigned char *pk, char  **pk64) {
     int len64 = 4 * (1 + (ED25519_KEY_SIZE / 3)) + 1;
     *pk64 = (char *) calloc(len64, sizeof(char));
-    pk_to_base64(pk, ED25519_KEY_SIZE, *pk64, len64);
+    if (*pk64) {
+        pk_to_base64(pk, ED25519_KEY_SIZE, *pk64, len64);
+    }
 }

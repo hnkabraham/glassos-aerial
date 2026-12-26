@@ -35,12 +35,15 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
     private var keepOn = false
     /** What the receiver opened the screen for ([ReceiverScreen.Trigger]). */
     private var trigger = ReceiverScreen.Trigger.SHOW
+    /** It came for a code and has shown nothing else since. */
+    private var forCode = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DebugHooks.strictMode(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         trigger = triggerOf(intent)
+        forCode = trigger == ReceiverScreen.Trigger.PIN
         view = ReceiverView(this, this)
         setContentView(view)
         bound = bindService(Intent(this, AirPlayService::class.java).setAction(AirPlayService.ACTION_LOCAL), conn, 0)
@@ -52,6 +55,7 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
         super.onNewIntent(intent)
         setIntent(intent)
         trigger = triggerOf(intent)
+        forCode = trigger == ReceiverScreen.Trigger.PIN
     }
 
     private fun triggerOf(i: Intent?) =
@@ -63,7 +67,7 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
             main.removeCallbacks(noReceiver)
             service = svc
             surface?.let { svc.setVideoSurface(it) }
-            if (started) svc.setActivityVisible(true)
+            if (started && !isFinishing) svc.setActivityVisible(this@AirPlayActivity, true)
             svc.addListener(this@AirPlayActivity)
         }
 
@@ -89,13 +93,13 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
     override fun onStart() {
         super.onStart()
         started = true
-        service?.setActivityVisible(true)
+        service?.setActivityVisible(this, true)
     }
 
     override fun onStop() {
         super.onStop()
         started = false
-        service?.setActivityVisible(false)
+        service?.setActivityVisible(this, false)
     }
 
     override fun onDestroy() {
@@ -122,15 +126,26 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
         }
         val before = last
         last = s
-        val ended = if (before == null) ReceiverScreen.stale(trigger, s) else ReceiverScreen.ended(before, s)
+        val hidden = service?.hidden == true
+        if (service?.askedByHand == true) forCode = false
+        val ended = if (before == null) ReceiverScreen.stale(trigger, s, hidden) else ReceiverScreen.ended(before, s, hidden, forCode)
+        if (s.pin == null) forCode = false
         if (ended && !isFinishing) {
             // "Screen Mirroring is off" stays a moment; a session that ended returns to what was there at once.
             main.removeCallbacks(close)
             if (ReceiverScreen.content(s) == ReceiverScreen.Content.OFF) main.postDelayed(close, OFF_MS) else close.run()
+        } else if (ReceiverScreen.inSession(s)) {
+            // The receiver is back and a sender with it before "off" was gone.
+            main.removeCallbacks(close)
         }
     }
 
     private val close = Runnable { if (!isFinishing) finish() }
+
+    override fun finish() {
+        service?.screenCloses(this)
+        super.finish()
+    }
 
     // ---------- ReceiverView.Host ----------
 
@@ -150,9 +165,16 @@ class AirPlayActivity : Activity(), AirPlayService.Listener, ReceiverView.Host {
 
     // ---------- Keys ----------
 
-    /** Back hides the screen; a mirrored screen goes on decoding without it, and SHOW brings it back. */
+    /**
+     * Back hides the screen; a mirrored screen goes on decoding without it, and SHOW brings it back. A code over the
+     * picture goes first, alone.
+     */
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
+        if (last?.let { ReceiverScreen.codeOverVideo(it) } == true) {
+            service?.dismissPin()
+            return
+        }
         service?.hide()
         finish()
     }

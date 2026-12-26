@@ -11,6 +11,10 @@
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  *  Lesser General Public License for more details.
+ *
+ *===================================================================
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include "crypto.h"
@@ -29,6 +33,7 @@
 #define SRP_SHA SRP_SHA1
 #define SRP_NG SRP_NG_2048
 #define SRP_M2_SIZE 64
+#define SRP_PROOF_SIZE 20 /* GlassOS: of SRP_SHA */
 #define SRP_PRIVATE_KEY_SIZE 32
 #define GCM_AUTHTAG_SIZE 16
 #define SHA512_KEY_LENGTH 64
@@ -37,7 +42,7 @@ typedef struct pairing_s pairing_t;
 typedef struct pairing_session_s pairing_session_t;
 
 pairing_t *pairing_init_generate(const char *device_id, const char *keyfile, int *result);
-void pairing_get_public_key(pairing_t *pairing, unsigned char public_key[ED25519_KEY_SIZE]);
+int pairing_get_public_key(pairing_t *pairing, unsigned char public_key[ED25519_KEY_SIZE]);
 
 pairing_session_t *pairing_session_init(pairing_t *pairing);
 void pairing_session_set_setup_status(pairing_session_t *session);

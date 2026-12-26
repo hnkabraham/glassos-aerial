@@ -134,7 +134,7 @@ object BackupCodec {
     const val MAX_BYTES = 256 * 1024
     private const val MAX_LIST = 2000
 
-    val TOP_SHELF_IDS = setOf("tmdb", "apple", "scenes", "aerial")
+    val TOP_SHELF_IDS = setOf("tmdb", "tmdb_day", "tmdb_week", "apple", "scenes", "aerial")
     /** Built-in fallback backgrounds; a picture path (file:...) is specific to one TV and is not exported. */
     val SCENE_IDS = setOf("scene:desert", "scene:ocean", "scene:aurora", "scene:dark", "hero:photos")
     val CINEMA_DELAYS = listOf(0, 30, 60, 120, 300, 600, 1800)

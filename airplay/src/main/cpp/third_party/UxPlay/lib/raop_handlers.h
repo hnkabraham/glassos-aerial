@@ -32,6 +32,7 @@
 #define SECOND_IN_USECS 1000000
 #define SECOND_IN_NSECS 1000000000
 #define MAX_PW_ATTEMPTS 3
+#define MAX_STREAMS_PER_SETUP 8   /* GlassOS: senders ask for one or two (mirrored screen, sound) */
 
 typedef void (*raop_handler_t)(raop_conn_t *, http_request_t *,
                                http_response_t *, char **, int *);
@@ -117,22 +118,24 @@ raop_handler_info(raop_conn_t *conn,
     /* deviceID is the physical hardware address, and will not change */
     int hw_addr_raw_len = 0;
     const char *hw_addr_raw = dnssd_get_hw_addr(raop->dnssd, &hw_addr_raw_len);
-    char *hw_addr = calloc(1, 3 * hw_addr_raw_len);
+    /* GlassOS: on the stack; this and the public key below were used without a check whether there was memory */
+    char hw_addr[3 * MAX_HWADDR_LEN] = { '\0' };
     //int hw_addr_len =
-    utils_hwaddr_airplay(hw_addr, 3 * hw_addr_raw_len, hw_addr_raw, hw_addr_raw_len);
+    utils_hwaddr_airplay(hw_addr, sizeof(hw_addr), hw_addr_raw, hw_addr_raw_len);
     plist_t device_id_node = plist_new_string(hw_addr);
     plist_dict_set_item(res_node, "deviceID", device_id_node);
 
     plist_t mac_address_node = plist_new_string(hw_addr);
     plist_dict_set_item(res_node, "macAddress", mac_address_node);
-    free(hw_addr);
    
     /* Persistent Public Key */
     int pk_len = 0;
     char *pk = utils_parse_hex(raop->pk_str, strlen(raop->pk_str), &pk_len);
-    plist_t pk_node = plist_new_data(pk, pk_len);
-    plist_dict_set_item(res_node, "pk", pk_node);
-    free(pk);
+    if (pk) {
+        plist_t pk_node = plist_new_data(pk, pk_len);
+        plist_dict_set_item(res_node, "pk", pk_node);
+        free(pk);
+    }
 
     uint64_t features = dnssd_get_airplay_features(raop->dnssd);
     plist_t features_node = plist_new_uint(features);
@@ -264,10 +267,12 @@ raop_handler_pairpinstart(raop_conn_t *conn,
     } else {
         pin_4 = random_pin();
         if (pin_4 < 0) {
+            /* GlassOS: no code to show, so no pairing */
             logger_log(raop->logger, LOGGER_ERR, "Failed to generate random pin");
-        } else {
-            raop->pin = (unsigned short) pin_4 % 10000;
+            http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+            return;
         }
+        raop->pin = (unsigned short) pin_4 % 10000;
     }
     char pin[6] = { '\0' };
     snprintf(pin, 5, "%04u", pin_4);
@@ -310,6 +315,7 @@ pin_attempt_failed(raop_t *raop) {
             return;
         }
         raop->pin = (unsigned short) (pin_4 % 10000 + 10000);
+        raop->pin_renewals++;
         char pin[6] = { '\0' };
         snprintf(pin, 5, "%04u", (unsigned int) (pin_4 % 10000));
         logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin: a new code replaces the old one");
@@ -317,6 +323,22 @@ pin_attempt_failed(raop_t *raop) {
             raop->callbacks.display_pin(raop->callbacks.cls, pin);
         }
     }
+}
+
+/* GlassOS: whether pairing must wait after a wrong code */
+static bool
+pin_attempt_refused(raop_t *raop) {
+    uint64_t now = pin_clock_ns();
+    if (now >= raop->pin_retry_ns) {
+        return false;
+    }
+    if (raop->pin_retry_ns == UINT64_MAX) {
+        logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused until the receiver restarts");
+    } else {
+        logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused: %d s left after a wrong code",
+                   (int) ((raop->pin_retry_ns - now) / SECOND_IN_NSECS) + 1);
+    }
+    return true;
 }
 
 static void
@@ -333,8 +355,8 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
     if (request_datalen > 0) {
         char *header_str= NULL; 
         http_request_get_header_string(request, &header_str);
-        logger_log(raop->logger, LOGGER_INFO, "request header: %s", header_str);
-        data_is_plist = (strstr(header_str,"apple-binary-plist") != NULL);
+        logger_log(raop->logger, LOGGER_INFO, "request header: %s", header_str ? header_str : "");
+        data_is_plist = (header_str && strstr(header_str,"apple-binary-plist") != NULL);
         free(header_str);
     }
     if (!data_is_plist) {
@@ -355,19 +377,18 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
   
     if (PLIST_IS_STRING(req_method_node) && PLIST_IS_STRING(req_user_node)) {
         /* this is the initial pair-setup-pin request */
-        /* GlassOS: not while a wrong code's wait lasts */
-        uint64_t now = pin_clock_ns();
-        if (now < raop->pin_retry_ns) {
-            if (raop->pin_retry_ns == UINT64_MAX) {
-                logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused until the receiver restarts");
-            } else {
-                logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin refused: %d s left after a wrong code",
-                           (int) ((raop->pin_retry_ns - now) / SECOND_IN_NSECS) + 1);
-            }
+        conn->pin_step = 0;
+        /* GlassOS: not while a wrong code's wait lasts, and not without a code on the screen: 0 stands for none, it
+         * is not the code "0000" */
+        if (pin_attempt_refused(raop)) {
             plist_free(req_root_node);
             goto authentication_failed;
         }
-        conn->pin_step = 0;
+        if (raop->pin == 0) {
+            logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin without a pair-pin-start");
+            plist_free(req_root_node);
+            goto authentication_failed;
+        }
         const char *salt = NULL;
         char pin[6] = { '\0' };
         const char *pk = NULL;
@@ -375,15 +396,20 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         char *method = NULL;
         char *user = NULL;
         plist_get_string_val(req_method_node, &method);
-        if (strncmp(method, "pin", strlen (method))) {
-            logger_log(raop->logger, LOGGER_ERR, "error, required method is \"pin\", client requested \"%s\"", method);
-            free (method);
+        if (!method || strcmp(method, "pin")) {
+            logger_log(raop->logger, LOGGER_ERR, "error, required method is \"pin\", client requested \"%s\"",
+                       method ? method : "");
+            plist_mem_free(method);
             plist_free (req_root_node);
-            return;
+            goto authentication_failed;
         }
         plist_mem_free(method);
         method = NULL;
         plist_get_string_val(req_user_node, &user);
+        if (!user) {
+            plist_free (req_root_node);
+            goto authentication_failed;
+        }
         logger_log(raop->logger, LOGGER_INFO, "pair-setup-pin:  device_id = %s", user);
         snprintf(pin, 6, "%04u", raop->pin % 10000);
         if (raop->pin < 10000) {
@@ -401,12 +427,14 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         plist_t res_root_node = plist_new_dict();
         plist_t res_salt_node = plist_new_data(salt, len_salt);
         plist_t res_pk_node = plist_new_data(pk, len_pk);
+        free ((char *) pk);
         plist_dict_set_item(res_root_node, "pk", res_pk_node);	
         plist_dict_set_item(res_root_node, "salt", res_salt_node);
         plist_to_bin(res_root_node, response_data, (uint32_t*) response_datalen);
         plist_free(res_root_node);
         http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
         conn->pin_step = 1;
+        conn->pin_renewals = raop->pin_renewals;
         return;
     } else if (PLIST_IS_DATA(req_pk_node) && PLIST_IS_DATA(req_proof_node)) {
         /* this is the second part of pair-setup-pin request */
@@ -418,6 +446,17 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
             goto authentication_failed;
         }
         conn->pin_step = 0;
+        /* GlassOS: the wait after a wrong code is for all connections, also for those that began before it, and a
+         * replaced code is no longer good for any of them */
+        if (conn->pin_renewals != raop->pin_renewals) {
+            logger_log(raop->logger, LOGGER_ERR, "pair-setup-pin: the code was replaced since this pairing began");
+            plist_free(req_root_node);
+            goto authentication_failed;
+        }
+        if (pin_attempt_refused(raop)) {
+            plist_free(req_root_node);
+            goto authentication_failed;
+        }
         char *client_pk = NULL;
         char *client_proof = NULL;
         unsigned char proof[64] = { '\0' };
@@ -426,8 +465,10 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         uint64_t client_proof_len = 0;
         plist_get_data_val(req_pk_node, &client_pk, &client_pk_len); 
         plist_get_data_val(req_proof_node, &client_proof, &client_proof_len);
-        if (client_proof_len > sizeof(proof)) {
-            logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client_proof_len %d invalid)", (int) client_proof_len);
+        if (!client_pk || client_pk_len < 1 || client_pk_len > SRP_PK_SIZE ||
+            !client_proof || client_proof_len < SRP_PROOF_SIZE || client_proof_len > sizeof(proof)) {
+            logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client_pk_len %d or client_proof_len %d"
+                       " invalid)", (int) client_pk_len, (int) client_proof_len);
             free (client_proof);
             free (client_pk);
             plist_free(req_root_node);
@@ -460,7 +501,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
             free (str);
         }
         plist_t res_root_node = plist_new_dict();
-        plist_t res_proof_node = plist_new_data((const char *) proof, 20);
+        plist_t res_proof_node = plist_new_data((const char *) proof, SRP_PROOF_SIZE);
         plist_dict_set_item(res_root_node, "proof", res_proof_node);	
         plist_to_bin(res_root_node, response_data, (uint32_t*) response_datalen);
         plist_free(res_root_node);
@@ -485,9 +526,19 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         plist_get_data_val(req_epk_node, &client_epk, &client_epk_len); 
         plist_get_data_val(req_authtag_node, &client_authtag, &client_authtag_len);
 
+        if (!client_epk || client_epk_len != ED25519_KEY_SIZE ||
+            !client_authtag || client_authtag_len != GCM_AUTHTAG_SIZE) {
+            logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client_epk_len %d or client_authtag_len %d"
+                       " invalid)", (int) client_epk_len, (int) client_authtag_len);
+            free (client_authtag);
+            free (client_epk);
+            plist_free(req_root_node);
+            goto authentication_failed;
+        }
         if (logger_debug) {
             char *str = utils_data_to_string((const unsigned char *) client_epk, client_epk_len, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "client_epk %d:\n%s\n", (int) client_epk_len, str);
+            free (str);
             str = utils_data_to_string((const unsigned char *) client_authtag, client_authtag_len, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "client_authtag  %d:\n%s\n", (int) client_authtag_len, str);
             free (str);
@@ -499,13 +550,25 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         free (client_epk);
         plist_free(req_root_node);
         ret = srp_confirm_pair_setup(conn->session, raop->pairing, epk, authtag);
-        if (ret < 0) {
+        if (ret != ED25519_KEY_SIZE) {
             logger_log(raop->logger, LOGGER_ERR, "pair-pin-setup (step 3): client authentication failed\n");
             goto authentication_failed;
         } else {
             logger_log(raop->logger, LOGGER_DEBUG, "pair-pin-setup success\n");
         }
         pairing_session_set_setup_status(conn->session);
+        /* GlassOS: this sender gave the PIN. Its key is registered now, not only at SETUP, because it may go on with
+         * pair-verify on a new connection. */
+        conn->authorized = true;
+        if (raop->callbacks.register_client) {
+            char *client_device_id = NULL;
+            char *client_pk = NULL;
+            get_pairing_session_client_data(conn->session, &client_device_id, &client_pk);
+            if (client_pk) {
+                raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, NULL);
+                free (client_pk);
+            }
+        }
         plist_t res_root_node = plist_new_dict();
         plist_t res_epk_node = plist_new_data((const char *) epk, 32);
         plist_t res_authtag_node = plist_new_data((const char *) authtag, 16);
@@ -516,6 +579,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
         return;
     }
+    plist_free(req_root_node);
  authentication_failed:;
     http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
 }
@@ -537,8 +601,14 @@ raop_handler_pairsetup(raop_conn_t *conn,
         return;
     }
 
-    pairing_get_public_key(raop->pairing, public_key);
-    pairing_session_set_setup_status(conn->session);
+    if (pairing_get_public_key(raop->pairing, public_key) < 0) {
+        logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 public key");
+        return;
+    }
+    /* GlassOS: this needs no PIN, so with one it changes nothing: pair-verify still looks for a registered client */
+    if (!raop->use_pin) {
+        pairing_session_set_setup_status(conn->session);
+    }
 
     *response_data = calloc(1, sizeof(public_key));
     if (*response_data) {
@@ -548,16 +618,30 @@ raop_handler_pairsetup(raop_conn_t *conn,
     }
 }
 
+/* GlassOS: whether this key is that of a client that gave the PIN before. Without the callback nobody is known. */
+static bool
+client_is_registered(raop_t *raop, const unsigned char *pk)
+{
+    bool registered = false;
+    if (raop->callbacks.check_register) {
+        char *pk64 = NULL;
+        ed25519_pk_to_base64(pk, &pk64);
+        if (pk64) {
+            registered = raop->callbacks.check_register(raop->callbacks.cls, pk64);
+            free (pk64);
+        }
+    }
+    return registered;
+}
+
 static void
 raop_handler_pairverify(raop_conn_t *conn,
                         http_request_t *request, http_response_t *response,
                         char **response_data, int *response_datalen)
 {
     raop_t *raop = conn->raop;
-    bool register_check = false;  
     if (pairing_session_check_handshake_status(conn->session)) {
         pairing_session_set_setup_status(conn->session);
-        register_check = raop->use_pin;
     }
     unsigned char public_key[X25519_KEY_SIZE];
     unsigned char signature[PAIRING_SIG_SIZE];
@@ -575,29 +659,24 @@ raop_handler_pairverify(raop_conn_t *conn,
             logger_log(raop->logger, LOGGER_ERR, "Invalid pair-verify data");
             return;
         }
-        /* We can fall through these errors, the result will just be garbage... */
+        /* GlassOS: every step 1 names a key and starts anew: what an earlier one named no longer counts. A client that
+         * is not registered gets the empty answer (which makes it ask for the PIN), unless it gave the PIN already. */
+        conn->verify_registered = raop->use_pin && client_is_registered(raop, data + 4 + X25519_KEY_SIZE);
+        if (raop->use_pin && !conn->authorized && !conn->verify_registered) {
+            return;
+        }
+        /* GlassOS: these errors no longer fall through: a key without a shared secret is refused */
         if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
             logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
+            goto authentication_failed;
         }
         if (pairing_session_get_public_key(conn->session, public_key)) {
             logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
+            goto authentication_failed;
         }
         if (pairing_session_get_signature(conn->session, signature)) {
             logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 signature");
-        }
-        if (register_check) {
-            bool registered_client = true;
-            if (raop->callbacks.check_register) {
-                const unsigned char *pk = data + 4 + X25519_KEY_SIZE;
-                char *pk64 = NULL;
-                ed25519_pk_to_base64(pk, &pk64);
-                registered_client = raop->callbacks.check_register(raop->callbacks.cls, pk64);
-                free (pk64);
-            }
-
-            if (!registered_client) {
-                return;
-            }
+            goto authentication_failed;
         }
         *response_data = calloc(1, sizeof(public_key) + sizeof(signature));
         if (*response_data) {
@@ -614,15 +693,25 @@ raop_handler_pairverify(raop_conn_t *conn,
             return;
         }
 
+        bool registered = conn->verify_registered;
+        conn->verify_registered = false;
         if (pairing_session_finish(conn->session, data + 4)) {
             logger_log(raop->logger, LOGGER_ERR, "Incorrect pair-verify signature");
             http_response_set_disconnect(response, 1);
             return;
         }
         logger_log(raop->logger, LOGGER_DEBUG, "pair-verify: signature is verified");	    
+        /* GlassOS: the signature is by the key that step 1 of this handshake named */
+        if (registered) {
+            conn->authorized = true;
+        }
         http_response_add_header(response, "Content-Type", "application/octet-stream");
         break;
     }
+    return;
+ authentication_failed:
+    conn->verify_registered = false;
+    http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
 }
 
 static void
@@ -673,6 +762,24 @@ raop_handler_options(raop_conn_t *conn,
     http_response_add_header(response, "Public", "SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER");
 }
 
+/* GlassOS: ends the connection's session, if it has one: the streams first, since they use the clock */
+static void
+raop_conn_destroy_session(raop_conn_t *conn)
+{
+    if (conn->raop_rtp) {
+        raop_rtp_destroy(conn->raop_rtp);
+        conn->raop_rtp = NULL;
+    }
+    if (conn->raop_rtp_mirror) {
+        raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
+        conn->raop_rtp_mirror = NULL;
+    }
+    if (conn->raop_ntp) {
+        raop_ntp_destroy(conn->raop_ntp);
+        conn->raop_ntp = NULL;
+    }
+}
+
 static void
 raop_handler_setup(raop_conn_t *conn,
                    http_request_t *request, http_response_t *response,
@@ -706,6 +813,10 @@ raop_handler_setup(raop_conn_t *conn,
 	
     // For the response
     plist_t res_root_node = plist_new_dict();
+    char *deviceID = NULL;
+    /* GlassOS: what is wrong with a SETUP that fails, see setup_failed below */
+    int error_code = 400;
+    const char *error_text = "Bad Request";
 
     if (PLIST_IS_DATA(req_eiv_node) && PLIST_IS_DATA(req_ekey_node)) {
         // The first SETUP call that initializes keys and timing
@@ -718,10 +829,8 @@ raop_handler_setup(raop_conn_t *conn,
 
         // First setup
 
-        char *deviceID = NULL;
         plist_t req_deviceid_node = plist_dict_get_item(req_root_node, "deviceID");
         plist_get_string_val(req_deviceid_node, &deviceID);  
-
 
         /* RFC2617 Digest authentication (md5 hash) of uxplay client-access password, if set */
         if (!conn->authenticated && raop->callbacks.passwd) {
@@ -730,7 +839,7 @@ raop_handler_setup(raop_conn_t *conn,
             authorization = http_request_get_header(request, "Authorization");
             if (!authorization) {
                 // if random_pw is set, but client has changed, unset it 
-                if (raop->random_pw && strncmp(raop->random_pw + pin_len + 1,  deviceID, 17)) {
+                if (raop->random_pw && strncmp(raop->random_pw + pin_len + 1,  deviceID ? deviceID : "", 17)) {
                     free(raop->random_pw);
                     raop->random_pw = NULL;
                 }
@@ -755,7 +864,7 @@ raop_handler_setup(raop_conn_t *conn,
                     char *pin = raop->random_pw;
                     snprintf(pin, pin_len + 1, "%04u", pin_4 % 10000);
                     pin[pin_len] = '\0';
-                    snprintf(pin + pin_len + 1, 18, "%s", deviceID);
+                    snprintf(pin + pin_len + 1, 18, "%s", deviceID ? deviceID : "");
                 } else {
                     logger_log(raop->logger, LOGGER_ERR, "Failed to allocate raop->random_pw");
                 }
@@ -775,8 +884,10 @@ raop_handler_setup(raop_conn_t *conn,
                 char nonce_string[33] = { '\0' };
                 //bool stale = false;  //not implemented
                 if (len && authorization) {
-                    const char *ptr = strstr(authorization, "nonce=\"") +  strlen("nonce=\"");
-                    strncpy(nonce_string, ptr, 32);
+                    const char *ptr = strstr(authorization, "nonce=\"");
+                    if (ptr) {
+                        strncpy(nonce_string, ptr + strlen("nonce=\""), 32);
+                    }
                     const char *method = http_request_get_method(request);
                     conn->authenticated = pairing_digest_verify(method, authorization, password);
 		    if (!conn->authenticated) {
@@ -788,10 +899,10 @@ raop_handler_setup(raop_conn_t *conn,
                     }
                     if (conn->authenticated) {
                         //printf("initial authenticatication OK\n");
-                        conn->authenticated = conn->authenticated && !strcmp(nonce_string, raop->nonce);
+                        conn->authenticated = raop->nonce && !strcmp(nonce_string, raop->nonce);
                         if (!conn->authenticated) {
                             logger_log(raop->logger, LOGGER_INFO, "authentication rejected (nonce mismatch) %s %s",
-                                       nonce_string, raop->nonce);
+                                       nonce_string, raop->nonce ? raop->nonce : "");
                         }			
                     }
                     if (conn->authenticated && raop->random_pw) {
@@ -810,16 +921,25 @@ raop_handler_setup(raop_conn_t *conn,
                     unsigned char nonce[16] = { '\0' };
                     int len = 16;
                     uint64_t now = raop_ntp_get_local_time();
-                    assert (!pairing_session_make_nonce(conn->session, &now, url, nonce, len));
+                    /* GlassOS: this was inside an assert, so a release build did not do it: the nonce was all zeros */
+                    int ret = pairing_session_make_nonce(conn->session, &now, url, nonce, len);
                     if (raop->nonce) {
                         free(raop->nonce);
                     }
-                    raop->nonce = utils_hex_to_string(nonce, len);
+                    raop->nonce = ret < 0 ? NULL : utils_hex_to_string(nonce, len);
+                    if (!raop->nonce) {
+                        error_code = 500;
+                        error_text = "Internal Server Error";
+                        goto setup_failed;
+                    }
                     char response_text[80] = "Digest realm=\"raop\", nonce=\"";
                     strncat(response_text, raop->nonce, 80 - strlen(response_text) - 1);
                     strncat(response_text, "\"", 80 - strlen(response_text) - 1);
                     http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
                     http_response_add_header(response, "WWW-Authenticate", response_text);
+                    plist_mem_free(deviceID);
+                    plist_free(res_root_node);
+                    plist_free(req_root_node);
                     return;
                 }
             }
@@ -843,8 +963,8 @@ raop_handler_setup(raop_conn_t *conn,
             get_pairing_session_client_data(conn->session, &client_device_id, &client_pk);
             if (client_pk && !strcmp(deviceID, client_device_id)) { 
                 raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, name); 
-                free (client_pk);
             }
+            free (client_pk);
         }
         plist_mem_free(deviceID);
         deviceID = NULL;
@@ -860,9 +980,15 @@ raop_handler_setup(raop_conn_t *conn,
         }
 
         plist_get_data_val(req_eiv_node, &eiv, &eiv_len);
+        logger_log(raop->logger, LOGGER_DEBUG, "eiv_len = %llu", eiv_len);
+        /* GlassOS: these two have one length only, and are copied as if they had it */
+        if (!eiv || eiv_len != sizeof(aesiv)) {
+            logger_log(raop->logger, LOGGER_ERR, "SETUP with an eiv of %llu bytes", eiv_len);
+            free(eiv);
+            goto setup_failed;
+        }
         memcpy(aesiv, eiv, 16);
         free(eiv);	
-        logger_log(raop->logger, LOGGER_DEBUG, "eiv_len = %llu", eiv_len);
         if (logger_debug) {
             char* str = utils_data_to_string(aesiv, 16, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "16 byte aesiv (needed for AES-CBC audio decryption iv):\n%s", str);
@@ -872,9 +998,14 @@ raop_handler_setup(raop_conn_t *conn,
         char* ekey = NULL;
         uint64_t ekey_len = 0;
         plist_get_data_val(req_ekey_node, &ekey, &ekey_len);
+        logger_log(raop->logger, LOGGER_DEBUG, "ekey_len = %llu", ekey_len);
+        if (!ekey || ekey_len != sizeof(eaeskey)) {
+            logger_log(raop->logger, LOGGER_ERR, "SETUP with an ekey of %llu bytes", ekey_len);
+            free(ekey);
+            goto setup_failed;
+        }
         memcpy(eaeskey,ekey,72);
         free(ekey);
-        logger_log(raop->logger, LOGGER_DEBUG, "ekey_len = %llu", ekey_len);
         // eaeskey is 72 bytes, aeskey is 16 bytes
         if (logger_debug) {
             char *str = utils_data_to_string((unsigned char *) eaeskey, ekey_len, 16);
@@ -883,6 +1014,11 @@ raop_handler_setup(raop_conn_t *conn,
         }
         int ret = fairplay_decrypt(conn->fairplay, (unsigned char*) eaeskey, aeskey);
         logger_log(raop->logger, LOGGER_DEBUG, "fairplay_decrypt ret = %d", ret);
+        if (ret < 0) {
+            /* GlassOS: without the key (no fp-setup before this) no stream could be decrypted */
+            logger_log(raop->logger, LOGGER_ERR, "SETUP without a completed fp-setup");
+            goto setup_failed;
+        }
         if (logger_debug) {
             char *str = utils_data_to_string(aeskey, 16, 16);
             logger_log(raop->logger, LOGGER_DEBUG, "16 byte aeskey (fairplay-decrypted from ekey):\n%s", str);
@@ -926,8 +1062,13 @@ raop_handler_setup(raop_conn_t *conn,
                 sha_ctx_t *ctx = sha_init();
                 sha_update(ctx, eaeskey, 16);
                 sha_update(ctx, ecdh_secret, 32);
-                sha_final(ctx, eaeskey, NULL);
+                ret = sha_final(ctx, eaeskey, NULL);
                 sha_destroy(ctx);
+                if (ret < 0) {
+                    error_code = 500;
+                    error_text = "Internal Server Error";
+                    goto setup_failed;
+                }
                 memcpy(aeskey, eaeskey, 16);
                 if (logger_debug) {
                     char *str = utils_data_to_string(aeskey, 16, 16);
@@ -984,9 +1125,8 @@ raop_handler_setup(raop_conn_t *conn,
         }
         unsigned short timing_lport = raop->timing_lport;
 
-        conn->raop_ntp = NULL;
-        conn->raop_rtp = NULL;
-        conn->raop_rtp_mirror = NULL;
+        /* GlassOS: a second SETUP with keys starts a new session: the first one's threads and sockets go with it */
+        raop_conn_destroy_session(conn);
         char remote[40] = { 0 };
         int len = utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, remote, (int) sizeof(remote));
         if (!len || len > (int) sizeof(remote)) {
@@ -994,16 +1134,26 @@ raop_handler_setup(raop_conn_t *conn,
             logger_log(raop->logger, LOGGER_ERR, "failed to extract valid client ip address:\n"
                        "*** UxPlay will be unable to send communications to client.\n"
                        "*** address length %d, zone_id %u address data:\n%sparser returned \"%s\"\n",
-                       conn->remotelen, conn->zone_id, str, remote);
+                       conn->remotelen, conn->zone_id, str ? str : "", remote);
             free(str);
         }
         conn->raop_ntp = raop_ntp_init(raop->logger, &raop->callbacks, remote,
                                        conn->remotelen, (unsigned short) timing_rport, &time_protocol);
-        raop_ntp_start(conn->raop_ntp, &timing_lport);
-        conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
-                                       remote, conn->remotelen, aeskey, aesiv);
-        conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
-                                                     conn->raop_ntp, remote, conn->remotelen, aeskey);
+        if (conn->raop_ntp) {
+            raop_ntp_start(conn->raop_ntp, &timing_lport);
+            conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
+                                           remote, conn->remotelen, aeskey, aesiv);
+            conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
+                                                         conn->raop_ntp, remote, conn->remotelen, aeskey);
+        }
+        /* GlassOS: a client address that cannot be parsed, or no memory */
+        if (!conn->raop_ntp || !conn->raop_rtp || !conn->raop_rtp_mirror) {
+            logger_log(raop->logger, LOGGER_ERR, "SETUP failed to start a session");
+            raop_conn_destroy_session(conn);
+            error_code = 500;
+            error_text = "Internal Server Error";
+            goto setup_failed;
+        }
 
         /* the event port is not used in mirror mode or audio mode */
         unsigned short event_port = 0;
@@ -1021,10 +1171,15 @@ raop_handler_setup(raop_conn_t *conn,
         plist_t res_streams_node = plist_new_array();
 
         int count = plist_array_get_size(req_streams_node);
+        if (count > MAX_STREAMS_PER_SETUP) {
+            /* GlassOS: each one restarts a stream; thousands would keep the only server thread busy for minutes */
+            logger_log(raop->logger, LOGGER_WARNING, "SETUP names %d streams, using the first %d", count, MAX_STREAMS_PER_SETUP);
+            count = MAX_STREAMS_PER_SETUP;
+        }
         for (int i = 0; i < count; i++) {
             plist_t req_stream_node = plist_array_get_item(req_streams_node, i);
             plist_t req_stream_type_node = plist_dict_get_item(req_stream_node, "type");
-            uint64_t type;
+            uint64_t type = 0;
             plist_get_uint_val(req_stream_type_node, &type);
             logger_log(raop->logger, LOGGER_DEBUG, "type = %llu", type);
 
@@ -1141,6 +1296,14 @@ raop_handler_setup(raop_conn_t *conn,
     plist_free(res_root_node);
     plist_free(req_root_node);
     http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
+    return;
+
+    /* GlassOS: no ports in the answer, and no session: an earlier one goes on if this SETUP was refused for its keys */
+ setup_failed:
+    plist_mem_free(deviceID);
+    plist_free(res_root_node);
+    plist_free(req_root_node);
+    http_response_init(response, "RTSP/1.0", error_code, error_text);
 }
 
 static void
@@ -1287,6 +1450,10 @@ raop_handler_feedback(raop_conn_t *conn,
 {
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_DEBUG, "raop_handler_feedback");
+    /* GlassOS: a sender may ask this while its user types the PIN: it gets its answer, but is no client yet */
+    if (raop->use_pin && !conn->authorized) {
+        return;
+    }
     /* register receipt of client's "heartbeat" signal  */
     raop->callbacks.conn_feedback(raop->callbacks.cls);
 }
@@ -1344,9 +1511,9 @@ raop_handler_teardown(raop_conn_t *conn,
     plist_t req_streams_node = plist_dict_get_item(req_root_node, "streams");
     /* Process stream teardown requests */
     if (PLIST_IS_ARRAY(req_streams_node)) {
-        uint64_t val = 0;
         int count = plist_array_get_size(req_streams_node);
         for (int i = 0; i < count; i++) {
+            uint64_t val = 0;
             plist_t req_stream_node = plist_array_get_item(req_streams_node,i);
             plist_t req_stream_type_node = plist_dict_get_item(req_stream_node, "type");
             plist_get_uint_val(req_stream_type_node, &val);

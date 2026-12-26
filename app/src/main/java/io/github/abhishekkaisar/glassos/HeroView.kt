@@ -53,6 +53,8 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
     private var fade = 0f
     private var curShownClock = 0L
     private val loading = HashSet<String>()
+    /** Slides that could not be loaded (a broken file, no memory): rotation passes them by until their wait ends. */
+    private val failed = FailedTries(10_000, 600_000) { SystemClock.uptimeMillis() }
     private val exec = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private var frameQueued = false
@@ -110,11 +112,13 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
         slides = list
         if (same && cur != null) return
         gen++
+        pendingIdx = -1
+        failed.clear()
         val keep = cur?.slide?.key?.let { k -> list.indexOfFirst { it.key == k } } ?: -1
         if (keep >= 0) {
             curIdx = keep
             cur?.index = keep
-            prefetch((keep + 1) % list.size)
+            following(keep)?.let { prefetch(it) }
         } else if (list.isNotEmpty()) {
             goTo(0)
         }
@@ -122,8 +126,7 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
     }
 
     fun step(dir: Int) {
-        if (slides.size < 2) return
-        goTo(((curIdx + dir) % slides.size + slides.size) % slides.size)
+        following(curIdx, dir)?.let { goTo(it, dir) }
     }
 
     fun current(): Slide? = cur?.slide
@@ -169,11 +172,18 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
             val l = loader(s)
             handler.post {
                 loading.remove(s.key)
-                if (l == null) return@post
+                val asked = g == gen && pendingIdx >= 0 && slides.getOrNull(pendingIdx)?.key == s.key
+                if (l == null) {
+                    failed.add(s.key)
+                    // On to the next one that may load; when none may, the frame loop tries again after a wait.
+                    if (asked) following(pendingIdx, pendingDir)?.let { goTo(it, pendingDir) }
+                    kick()
+                    return@post
+                }
+                failed.worked(s.key)
                 cache[s.key] = l
                 trim()
-                if (l === cache[slides.getOrNull((curIdx + 1) % slides.size.coerceAtLeast(1))?.key]) kick()
-                if (g == gen && pendingIdx >= 0 && slides.getOrNull(pendingIdx)?.key == s.key) {
+                if (asked) {
                     val p = pendingIdx
                     pendingIdx = -1
                     beginFade(l, p)
@@ -182,15 +192,21 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
         }
     }
 
+    /** The slide to show as soon as it has loaded, or -1, and the direction to go on in if it cannot load. */
     private var pendingIdx = -1
+    private var pendingDir = 1
     private var warm: Loaded? = null
 
-    private fun goTo(i: Int) {
+    private fun goTo(i: Int, dir: Int = 1) {
         val s = slides.getOrNull(i) ?: return
         val l = cache[s.key]
         if (l != null) { pendingIdx = -1; beginFade(l, i) }
-        else { pendingIdx = i; prefetch(i) }
+        else { pendingIdx = i; pendingDir = dir; prefetch(i) }
     }
+
+    /** The slide after [i] in direction [dir], passing by those that could not be loaded; null when there is none. */
+    private fun following(i: Int, dir: Int = 1): Int? =
+        FailedTries.next(i, dir, slides.size) { failed.isWaiting(slides[it].key) }
 
     private fun beginFade(l: Loaded, i: Int) {
         if (next != null) finishFade()
@@ -211,19 +227,31 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
         next = null
         fade = 0f
         trim()
-        if (slides.size > 1) prefetch((curIdx + 1) % slides.size)
+        following(curIdx)?.let { prefetch(it) }
     }
 
     /** Keeps the shown slide, the incoming one and the prefetched next one; drops the rest. */
     private fun trim() {
         if (cache.size <= 3) return
-        val nextKey = slides.getOrNull((curIdx + 1) % slides.size.coerceAtLeast(1))?.key
+        val nextKey = following(curIdx)?.let { slides[it].key }
         val keep = setOf(cur?.slide?.key, next?.slide?.key, nextKey)
         val it = cache.entries.iterator()
         while (it.hasNext() && cache.size > 3) {
             val e = it.next()
             if (e.key !in keep) { it.remove(); drop(e.value) }
         }
+    }
+
+    /** Lets go of every decoded slide not on screen (8 MB each); the next one is loaded again when its turn comes. */
+    private fun trimToShown() {
+        warm = null
+        val it = cache.values.iterator()
+        while (it.hasNext()) {
+            val l = it.next()
+            if (l !== cur && l !== next) { it.remove(); drop(l) }
+        }
+        // The last frame can hold the next slide's first pixel (see [warm]): draw one without it before it is recycled.
+        invalidate()
     }
 
     // ---------- Frame loop ----------
@@ -247,20 +275,30 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
         }
         val t = clock()
         var waitMs = -1L
+        val ni = following(curIdx)
         if (next == null && running && slides.size > 1 && cur != null) {
             val left = HOLD_MS - (t - curShownClock)
-            if (left <= 0) {
-                val ni = (curIdx + 1) % slides.size
+            if (ni == null) {
+                // No other slide could be loaded: this one stays until one may be tried again.
+                waitMs = maxOf(left, failed.nextMs() ?: 400)
+            } else if (left <= 0) {
                 val l = cache[slides[ni].key]
                 if (l != null) beginFade(l, ni) else { prefetch(ni); waitMs = 400 }
             } else {
                 waitMs = left
-                if (left < 3000) prefetch((curIdx + 1) % slides.size)
+                if (left < 3000) prefetch(ni)
             }
         }
+        // The slide asked for could not be loaded, nor any after it: again once a wait ends.
+        val asked = slides.getOrNull(pendingIdx)?.key
+        if (next == null && running && asked != null && asked !in loading) {
+            val i = if (failed.isWaiting(asked)) following(pendingIdx, pendingDir) else pendingIdx
+            if (i != null) goTo(i, pendingDir)
+            else (failed.nextMs() ?: 400).let { waitMs = if (waitMs < 0) it else minOf(waitMs, it) }
+        }
         // Upload the next slide's texture while the screen is still, so the crossfade's first frame has no 8 MB upload.
-        if (next == null && slides.size > 1) {
-            val nl = cache[slides[(curIdx + 1) % slides.size].key]
+        if (next == null && ni != null) {
+            val nl = cache[slides[ni].key]
             if (nl != null && !nl.warmed && nl !== cur) warm = nl
         }
         val kb = running && kenBurns && (kbActive(cur) || kbActive(next))
@@ -451,6 +489,9 @@ class HeroView(ctx: Context, private val loader: (Slide) -> Loaded?) : View(ctx)
                 if (live.none { it.holds(l) } && !l.sharp.isRecycled) l.sharp.recycle()
             }, 2000)
         }
+
+        /** [MemoryTrim]: every hero keeps only the slides it shows. */
+        fun trimAll() { live.toList().forEach { it.trimToShown() } }
 
         /** The soft dark wash in the top-left corner that keeps the title logo readable on bright art. */
         fun washPaint(w: Int): Paint = Paint().apply {

@@ -17,7 +17,7 @@ class MainActivity : Activity(), HomeHost {
         private set
 
     private val pkgReceiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) { HomeOverlay.discardSpare(); home.loadApps() }
+        override fun onReceive(c: Context, i: Intent) { home.loadApps { HomeOverlay.appsChanged() } }
     }
     private val timeReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) { home.updateTime() }
@@ -66,6 +66,8 @@ class MainActivity : Activity(), HomeHost {
         main.removeCallbacks(prepareOverlay)
         HomeOverlay.discardSpare()
         home.onResumed()
+        // Icons added to or changed in Pictures/Glass/icons show when Glass is back in front.
+        home.reloadAppsIfArtChanged { HomeOverlay.appsChanged() }
         HomeWatcher.sync(this)
         AppLockGuard.sync(this)
         // Screen Mirroring is on but this process knows of no receiver (it started after the receiver died): start it.
@@ -74,11 +76,14 @@ class MainActivity : Activity(), HomeHost {
     }
 
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
-    private val prepareOverlay = Runnable { HomeOverlay.prepare(this) }
+    private val prepareOverlay = Runnable {
+        MemoryTrim.trim(hidden = HomeOverlay.screen == null)
+        HomeOverlay.prepare(this)
+    }
 
     override fun onStop() {
         super.onStop()
-        // Another app is in front: get the Home overlay ready once that app has settled.
+        // Another app is in front: once it has settled, give back memory and get the Home overlay ready.
         main.removeCallbacks(prepareOverlay)
         main.postDelayed(prepareOverlay, 2000)
     }

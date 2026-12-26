@@ -24,7 +24,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
-#include <assert.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -75,12 +74,13 @@ struct airplay_video_s {
     bool initial_fetch_complete;
 };
 
+/* GlassOS: this and the functions below return NULL, where they ended the app, if there is no memory */
 static char *_raw_copy_playlist(const char *s) {
     size_t len = strlen(s);
     char *copy = (char *) malloc(len + 1);
     if (!copy) {
         printf("Memory allocation failure (playlist_copy)\n");
-        exit(1);
+        return NULL;
     }
     memcpy(copy, s, len);
     copy[len] = '\0';
@@ -91,8 +91,6 @@ static char *_raw_copy_playlist(const char *s) {
 airplay_video_t *airplay_video_init(raop_t *raop, unsigned short http_port, const char *lang) {
     char uri[] = "http://localhost:";
     char port[6] = { '\0' };
-    assert(raop);
-
     /* calloc guarantees that the 36-character strings apple_session_id and 
        playback_uuid are null-terminated */
     airplay_video_t *airplay_video =  (airplay_video_t *) calloc(1, sizeof(airplay_video_t));
@@ -106,6 +104,10 @@ airplay_video_t *airplay_video_init(raop_t *raop, unsigned short http_port, cons
     snprintf(port, sizeof(port), "%u", http_port);
     size_t len = strlen(uri) + strlen(port);
     airplay_video->local_uri_prefix = (char *) calloc (len + 1, sizeof(char));
+    if (!airplay_video->local_uri_prefix) {
+        free (airplay_video);
+        return NULL;
+    }
     strcat(airplay_video->local_uri_prefix, uri);
     strcat(airplay_video->local_uri_prefix, port);
 
@@ -163,96 +165,53 @@ airplay_video_destroy(airplay_video_t *airplay_video) {
     airplay_video = NULL;
 }
 
-void set_apple_session_id(airplay_video_t *airplay_video, const char * apple_session_id, size_t len) {
-    assert(apple_session_id && len == 36);
-    char *str = (char *) calloc(len + 1, sizeof(char));
+/* GlassOS: the six setters below had this each, with an exit() when there was no memory, and took for granted that
+ * there is a video. The old value stays if there is no new one. */
+static void replace_string(char **string, const char *value, size_t len) {
+    char *str = value ? (char *) calloc(len + 1, sizeof(char)) : NULL;
     if (!str) {
-        printf("Memory allocation failed (str)\n");
-        exit(1);
+        return;
     }
-    strncpy(str, apple_session_id, len);
-    if (airplay_video->apple_session_id) {
-        free(airplay_video->apple_session_id);
+    strncpy(str, value, len);
+    free(*string);
+    *string = str;
+}
+
+void set_apple_session_id(airplay_video_t *airplay_video, const char *apple_session_id, size_t len) {
+    if (airplay_video) {
+        replace_string(&airplay_video->apple_session_id, apple_session_id, len);
     }
-    airplay_video->apple_session_id = str;
-    str = NULL;
 }
 
 void set_playback_uuid(airplay_video_t *airplay_video, const char *playback_uuid, size_t len) {
-    assert(playback_uuid && len == 36);
-    char *str = (char *) calloc(len + 1, sizeof(char));
-    if (!str) {
-        printf("Memory allocation failed (str)\n");
-        exit(1);
+    if (airplay_video) {
+        replace_string(&airplay_video->playback_uuid, playback_uuid, len);
     }
-    strncpy(str, playback_uuid, len);
-    if (airplay_video->playback_uuid) {
-        free(airplay_video->playback_uuid);
-    }
-    airplay_video->playback_uuid = str;
-    str = NULL;
 }
 
 void set_uri_prefix(airplay_video_t *airplay_video, const char *uri_prefix, size_t len) {
-    assert(uri_prefix && len );
-    char *str = (char *) calloc(len + 1, sizeof(char));
-    if (!str) {
-        printf("Memory allocation failed (str)\n");
-        exit(1);
+    if (airplay_video) {
+        replace_string(&airplay_video->uri_prefix, uri_prefix, len);
     }
-    strncpy(str, uri_prefix, len);
-    if (airplay_video->uri_prefix) {
-        free(airplay_video->uri_prefix);
-    }
-    airplay_video->uri_prefix = str;
-    str = NULL;
 }
 
-void set_playback_location(airplay_video_t *airplay_video, const char *location, size_t len) {
-    assert(location && len );
-    char *str = (char *) calloc(len + 1, sizeof(char));
-    if (!str) {
-        printf("Memory allocation failed (str)\n");
-        exit(1);
+void set_playback_location(airplay_video_t *airplay_video, const char *playback_location, size_t len) {
+    if (airplay_video) {
+        replace_string(&airplay_video->playback_location, playback_location, len);
     }
-    strncpy(str, location, len);
-    if (airplay_video->playback_location) {
-        free(airplay_video->playback_location);
-    }
-    airplay_video->playback_location = str;
-    str = NULL;
 }
 
 void set_language_name(airplay_video_t *airplay_video, const char *language_name, size_t len) {
-    assert(language_name && len );
-    char *str = (char *) calloc(len + 1, sizeof(char));
-    if (!str) {
-        printf("Memory allocation failed (str)\n");
-        exit(1);
+    if (airplay_video) {
+        replace_string(&airplay_video->language_name, language_name, len);
     }
-    strncpy(str, language_name, len);
-    if (airplay_video->language_name) {
-        free(airplay_video->language_name);
-    }
-    airplay_video->language_name = str;
-    str = NULL;
 }
 
 void set_language_code(airplay_video_t *airplay_video, const char *language_code, size_t len) {
-    assert(language_code && len );
-    char *str = (char *) calloc(len + 1, sizeof(char));
-    if (!str) {
-        printf("Memory allocation failed (str)\n");
-        exit(1);
+    if (airplay_video) {
+        replace_string(&airplay_video->language_code, language_code, len);
     }
-    strncpy(str, language_code, len);
-    if (airplay_video->language_code) {
-        free(airplay_video->language_code);
-    }
-    airplay_video->language_code = str;
-    str = NULL;
 }
-
 
 const char *get_apple_session_id(airplay_video_t *airplay_video) {
     if (!airplay_video || !airplay_video->apple_session_id) {
@@ -360,6 +319,9 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
         return NULL;
     }
     language_t *languages = (language_t *) calloc(count + 2, sizeof(language_t));
+    if (!languages) {
+        return NULL;
+    }
     size_t length = 0;
     ptr = data;
     for (int i = 1; i <= count; i++) {
@@ -392,6 +354,9 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
         }
 	    len_name = end - ptr;
 	    languages[i].name = (char *) calloc(len_name + 1, sizeof(char));
+	    if (!languages[i].name) {
+            break;
+        }
 	    memcpy(languages[i].name, ptr, len_name *sizeof(char));
 	    if (!(ptr = strstr(ptr, "LANGUAGE="))) {
             break;
@@ -402,7 +367,8 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
         if (!(end = strchr(++ptr,'"'))) {
             break;
         }
-        strncpy(languages[i].code, ptr, end - ptr);
+        /* GlassOS: the client chooses the length */
+        snprintf(languages[i].code, sizeof(languages[i].code), "%.*s", (int) (end - ptr), ptr);
         if (!(ptr = strchr(ptr,'\n'))) {
             break;
         }
@@ -410,15 +376,20 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
         languages[i].len = (int) (ptr + 1 - languages[i].start);
 	    length += languages[i].len;
     }
-    assert (count1 == count);
-    
+    /* GlassOS: here and below, a playlist with another structure is used as it is */
+    if (count1 != count) {
+        goto unexpected;
+    }
+
     languages[count + 1].start = ++ptr;
     languages[count + 1].len = strlen(ptr);
     *languages[count + 1].code = '\0';
     languages[count + 1].name = NULL;
 
     length += languages[count + 1].len;
-    assert(length == strlen(data));
+    if (length != strlen(data)) {
+        goto unexpected;
+    }
     *slices = count + 2;
 
     int copies = 0;
@@ -429,22 +400,33 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
      }
 
     *language_count = count/copies;
-    assert(count == *language_count * copies);
+    if (count != *language_count * copies) {
+        goto unexpected;
+    }
 
     /* verify expected structure of language choice information */
     for (int i = 1; i <= count; i++) {
   	int j = i - *language_count;
         if (j > 0) {
-            assert (!strcmp(languages[i].code, languages[j].code));
+            if (strcmp(languages[i].code, languages[j].code)) {
+                goto unexpected;
+            }
         }
     }
     return languages;
+
+ unexpected:
+    for (int i = 1; i <= count; i++) {
+        free (languages[i].name);
+    }
+    free (languages);
+    *language_count = 0;
+    return NULL;
 }
 
 char * select_master_playlist_language(airplay_video_t *airplay_video, char *master_playlist) {
     int language_count, slices;  
     language_t *languages;
-    assert(master_playlist);
     if (!(languages = master_playlist_process_language(master_playlist,
                                                        &slices, &language_count))) {
         return master_playlist;
@@ -455,7 +437,6 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
     char *code = NULL;
     char *name = NULL;
 
-    assert(airplay_video);
     printf("%d available languages:\n\n", language_count);
     int i_default = 1;
     
@@ -471,7 +452,6 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
         printf("%2d %-5.5s \"%s\" %s\n",i, languages[i].code, languages[i].name, (languages[i].is_default ? "(DEFAULT)" : ""));
     }
     printf("\n");
-    assert(i_default >= 0);
 
     const char *ptrc = airplay_video->lang;;
     code = NULL;
@@ -513,18 +493,9 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
 
     /* update stored language code, name if changed */
     if (name != language_name) {   /* compare addresses */
-        size_t len = strlen(name);
-        char *new_language_name = (char *) calloc(len + 1, sizeof(char));
-        char *new_language_code = (char *) calloc(len + 1, sizeof(char));
-        if (!new_language_name || !new_language_code) {
-            printf("Memory allocation failure (new_language_name/code\n");
-            exit (1);
-        }
-        memcpy(new_language_name, name, len);
-        set_language_name(airplay_video, new_language_name, len);
-        len = strlen(code);
-        memcpy(new_language_code, code, len);
-        set_language_code(airplay_video, new_language_code, len);
+        /* GlassOS: these copy; the copies made here for them were never freed */
+        set_language_name(airplay_video, name, strlen(name));
+        set_language_code(airplay_video, code, strlen(code));
     }
     
     int len = 0;
@@ -536,7 +507,7 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
     char *new_master_playlist = (char *) calloc(len + 1, sizeof(char));
 
     char *ptr = new_master_playlist;
-    for (int i = 0; i < slices; i++) {
+    for (int i = 0; ptr && i < slices; i++) {
         if (strlen(languages[i].code) == 0 || !strcmp(languages[i].code, code)) {
             strncpy(ptr, languages[i].start, languages[i].len);
             ptr += languages[i].len;
@@ -547,6 +518,9 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
         free (languages[i].name);
     }
     free (languages);
+    if (!new_master_playlist) {
+        return master_playlist;
+    }
     free (master_playlist);
     
     return new_master_playlist;
@@ -578,16 +552,23 @@ void destroy_media_data_store(airplay_video_t *airplay_video) {
         }
     }
     free (media_data_store);
+    airplay_video->media_data_store = NULL;
     airplay_video->num_uri = 0;
 }
 
 void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, int num_uri) {  
     pthread_mutex_lock(&airplay_video->media_data_store_lock);
     destroy_media_data_store(airplay_video);
-    media_item_t *media_data_store = calloc(num_uri, sizeof(media_item_t));
+    /* GlassOS: a master playlist without any leaves none, not an empty one: get_duration() reads the first item */
+    media_item_t *media_data_store = num_uri > 0 ? calloc(num_uri, sizeof(media_item_t)) : NULL;
     if (!media_data_store) {
-        printf("Memory allocation failure (media_data_store)\n");
-        exit(1);
+        if (num_uri > 0) {
+            printf("Memory allocation failure (media_data_store)\n");
+        }
+        for (int i = 0; i < num_uri; i++) {
+            free (uri_list[i]);
+        }
+        num_uri = 0;
     }
     for (int i = 0; i < num_uri; i++) {
         media_data_store[i].uri = uri_list[i];
@@ -631,7 +612,7 @@ static int parse_media_playlist(media_item_t *media_item) {
     while (ptr) {
         const char *ptr1 = NULL;
         ptr = strstr(ptr, "#EXT");
-        if (!ptr || !memcmp(ptr, extinf, strlen(extinf))) {
+        if (!ptr || !strncmp(ptr, extinf, strlen(extinf))) {
             break;
         }
         ptr = strstr(ptr, extx);
@@ -640,9 +621,9 @@ static int parse_media_playlist(media_item_t *media_item) {
         }
         if ((ptr1 = strstr(ptr, playlist_type))) {
             ptr1 += strlen(playlist_type);
-            if (!memcmp(ptr1,"VOD", strlen("VOD"))) {
+            if (!strncmp(ptr1,"VOD", strlen("VOD"))) {
                 media_item->playlist_type = VOD;
-            } else if (!memcmp(ptr1,"EVENT", strlen("EVENT"))) {
+            } else if (!strncmp(ptr1,"EVENT", strlen("EVENT"))) {
                 media_item->playlist_type = EVENT;
             }
             ptr1 = NULL;
@@ -677,7 +658,7 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
     /* dont store duplicate media paylists */
     for (int i = 0; i < num && !media_data_store[num].fetch_pending; i++) {
         if (strcmp(media_data_store[i].uri, media_data_store[num].uri) == 0) {
-            if (strcmp(media_data_store[i].playlist, media_playlist) == 0) {
+            if (media_data_store[i].playlist && strcmp(media_data_store[i].playlist, media_playlist) == 0) {
                 media_data_store[num].num = i;
                 free (media_playlist);
                 pthread_mutex_unlock(&airplay_video->media_data_store_lock);
@@ -779,7 +760,7 @@ int analyze_media_playlist(char *playlist, float *duration, bool *endlist) {
 /* parse Master Playlist, make table of Media Playlist uri's that it lists */
 int create_media_uri_table(const char *url_prefix, const char *master_playlist_data,
                            int datalen, char ***media_uri_table, int *num_uri) {
-    const char *ptr = strstr(master_playlist_data, url_prefix);
+    const char *ptr = url_prefix ? strstr(master_playlist_data, url_prefix) : NULL;
     char ** table = NULL;
     if (ptr == NULL) {
         return -1;
@@ -790,7 +771,7 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
         if (end == NULL) {
             return 1;
         }
-        end += sizeof("m3u8");
+        end += strlen("m3u8");
         count++;
         ptr = strstr(end, url_prefix);
     }
@@ -809,12 +790,16 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
         if (end == NULL) {
             return 0;
         }
-        end += sizeof("m3u8");
-        size_t len = end - ptr - 1;
+        end += strlen("m3u8");
+        size_t len = end - ptr;
 	    uri  = (char *) calloc(len + 1, sizeof(char));
         if (!uri) {
             printf("Memory allocation failure (uri)\n");
-            exit(1);
+            while (count > 0) {
+                free (table[--count]);
+            }
+            free (table);
+            return -1;
         }
 	    memcpy(uri , ptr, len);
         table[count] = uri;
@@ -831,25 +816,28 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
 /* Adjust uri prefixes in the Master Playlist, for sending to the Media Player */
 char *adjust_master_playlist (char *fcup_response_data, int fcup_response_datalen,
                               const char *uri_prefix, char *uri_local_prefix) {
+    /* GlassOS: nothing was copied if there was nothing to replace */
+    if (!uri_prefix || !*uri_prefix || !uri_local_prefix || !strstr(fcup_response_data, uri_prefix)) {
+        return _raw_copy_playlist(fcup_response_data);
+    }
     size_t uri_prefix_len = strlen(uri_prefix);
     size_t uri_local_prefix_len = strlen(uri_local_prefix);
     int counter = 0;
     char *ptr = strstr(fcup_response_data, uri_prefix);
     while (ptr != NULL) {
         counter++;
-        ptr++;
+        ptr += uri_prefix_len;   /* GlassOS: as below, or the size is wrong when a prefix overlaps itself */
         ptr = strstr(ptr, uri_prefix);
     }
 
     size_t len = uri_local_prefix_len - uri_prefix_len;
     len *= counter;
     len += fcup_response_datalen;
-    int byte_count = 0;
     int new_len = (int) len;
     char *new_master = (char *) malloc(new_len + 1);
     if (!new_master) {
         printf("Memory allocation failure (new_master)\n");
-        exit(1);
+        return NULL;
     }
     new_master[new_len] = '\0';
     char *first = fcup_response_data;
@@ -860,21 +848,17 @@ char *adjust_master_playlist (char *fcup_response_data, int fcup_response_datale
         counter++;
         len = last - first;
         memcpy(new, first, len);
-        byte_count += len;
         first = last + uri_prefix_len;
         new += len;
         memcpy(new, uri_local_prefix, uri_local_prefix_len);
-        byte_count += uri_local_prefix_len;
         new += uri_local_prefix_len;
         last = strstr(last + uri_prefix_len, uri_prefix);
         if (last  == NULL) {
             len = fcup_response_data  + fcup_response_datalen  - first;
             memcpy(new, first, len);
-            byte_count += len;
             break;
         }
     }
-    assert(byte_count == new_len); 
     return new_master;
 }
 
@@ -887,7 +871,7 @@ static char *_quoted_field(const char *hay, const char *key, size_t *len) {
     if (!end) return NULL;
     *len = end - begin;
     char *val = (char *) calloc(*len + 1, sizeof(char));
-    assert(val);
+    if (!val) return NULL;
     memcpy(val, begin, *len);
     return val;
 }
@@ -934,7 +918,12 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
         params_size = (int *)  calloc(nparams, sizeof(int));     //must free
         if (!params_start || !params_size) {
             printf("Memory allocation failure (params_start/size)\n");
-            exit(1);
+            free (params_start);
+            free (params_size);
+            free (prefix);
+            free (base_uri);
+            free (params);
+            return NULL;
         }
         ptr = params;
         for (int i = 0; i < nparams; i++) {
@@ -965,7 +954,12 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
     char * new_playlist = (char *) malloc(new_len + 1);
     if (!new_playlist) {
         printf("Memory allocation failure (new_playlist)\n");
-        exit(1);
+        free (params_start);
+        free (params_size);
+        free (prefix);
+        free (base_uri);
+        free (params);
+        return NULL;
     }
     new_playlist[new_len] = '\0';
     const char *old_pos = media_playlist;
@@ -1053,8 +1047,6 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
     old_pos += len;
 
     new_playlist[byte_count] = '\0';
-    assert(byte_count <= (int) new_len);
-
     free (prefix);
     free (base_uri);
     free (params);

@@ -21,6 +21,14 @@ UxPlay/
     0010-modification-notices.patch  8548fd5662c22f5401c07322ded960ee3e8aff12fb27c0f8cf029a64811c9ecc  (GlassOS Aerial)
     0011-limit-pin-guessing.patch  72b8137104700dc3458a1e201eba4c9b6b74d2fabc4c04f856ea919e0b6f221d  (GlassOS Aerial)
     0012-reject-invalid-srp-key.patch  78ca3768021377b6852ecb730001b0f27c506ec3bb251175a4c6479416dd1300  (GlassOS Aerial)
+    0013-pin-required.patch  6054d0a858d42db62e153146e7276735e9a40d4cbb71b3f41eb386ef2d580f81  (GlassOS Aerial)
+    0014-requests-and-handlers.patch  3905ef7b0e29b0f84020aa10bd1dff8f9df52673672679ebbc1a943a37414a64  (GlassOS Aerial)
+    0015-connections-and-stopping.patch  02824ac3364ed3f90d3fa64083573366a76059b998d6bd29cab2ebb703e83c75  (GlassOS Aerial)
+    0016-bound-mirror-stream-input.patch  d602dfed7fb77fc91b973fe6c6f53979be760ae3cca3c3c387d8b3adb55863e2  (GlassOS Aerial)
+    0017-stream-thread-start-and-stop.patch  5a3e90e54a22f212e70759f8ce05bae7fc232a04f8e0f594fedb5148c22fd3a4  (GlassOS Aerial)
+    0018-check-audio-and-clock-packets.patch  266c3972a23ad5e2826edd3e9707cf3d0c72847afd6be79df06800f5948a131c  (GlassOS Aerial)
+    0019-limit-streams-per-setup.patch  498d0551fecf4caab8c1b90648f361277fecdbda79ce8a7db24debfe249ac66b  (GlassOS Aerial)
+    0020-streams-belong-to-their-sender.patch  cf8b7d343b2a5694538926f4da5aeae0a742c0935111ca5ad0d9bb431c4b64b3  (GlassOS Aerial)
 
 libplist/
   upstream  https://github.com/libimobiledevice/libplist.git
@@ -68,6 +76,7 @@ Adapted from jqssun/android-airplay-server (https://github.com/jqssun/android-ai
   Ported to GlassOS's package and restructured (never regenerated; each keeps the header):
     airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/service/AirPlayService.kt  <-  app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
     airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/service/Session.kt  <-  app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
+    airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/audio/SenderVolume.kt  <-  app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
     airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/AirPlayConfig.kt  <-  app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt
     airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/render/DisplayInfo.kt  <-  app/src/main/kotlin/io/github/jqssun/airplay/Display.kt
     airplay/src/main/java/io/github/abhishekkaisar/glassos/airplay/render/AudioConfig.kt  <-  app/src/main/kotlin/io/github/jqssun/airplay/renderer/AudioConfig.kt

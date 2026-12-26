@@ -16,7 +16,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -41,8 +40,10 @@ import io.github.abhishekkaisar.glassos.airplay.AirPlayStatus.State
 import io.github.abhishekkaisar.glassos.airplay.DebugOptions
 import io.github.abhishekkaisar.glassos.airplay.Protocol
 import io.github.abhishekkaisar.glassos.airplay.R
+import io.github.abhishekkaisar.glassos.airplay.audio.CoverArt
 import io.github.abhishekkaisar.glassos.airplay.audio.DacpController
 import io.github.abhishekkaisar.glassos.airplay.audio.DmapParser
+import io.github.abhishekkaisar.glassos.airplay.audio.SenderVolume
 import io.github.abhishekkaisar.glassos.airplay.audio.TrackInfo
 import io.github.abhishekkaisar.glassos.airplay.audio.VolumeBroadcast
 import io.github.abhishekkaisar.glassos.airplay.debug.DebugFeed
@@ -65,7 +66,6 @@ import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -124,7 +124,14 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     private var exitPending = false
     /** Bumped by every scheduled or cancelled exit: an exit waiting on the worker belongs to one of them only. */
     private var exitToken = 0
-    private var activityVisible = false
+    /** The receiver screen that shows, if one does. */
+    private var screen: Any? = null
+    private val activityVisible get() = screen != null
+    /** That screen is closing: it cannot take up what starts now, a new one has to. */
+    private var screenCloses = false
+    /** The user asked for the screen that shows, or comes, with SHOW: it does not go with a code that came later. */
+    var askedByHand = false
+        private set
     /** Back hid the receiver screen during this session: the session does not bring it back by itself. */
     private var userHid = false
     /** Debug builds: an MP4 played in as a mirror session (airplay-debug feed-mp4). */
@@ -279,6 +286,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     override fun onShow() {
         if (state != State.RUNNING) return
         userHid = false
+        askedByHand = true
         openScreen(Trigger.SHOW)
     }
 
@@ -333,12 +341,30 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
 
     fun clearVideoSurface(surface: Surface) = videoRenderer.clearSurface(surface)
 
-    /** The receiver screen shows (or not): the process stays when STOP comes while it shows. */
-    fun setActivityVisible(visible: Boolean) {
-        activityVisible = visible
-        if (visible) main.removeCallbacks(openCheck)
+    /**
+     * The receiver screen [who] shows (or not): the process stays when STOP comes while it shows. One that closes may
+     * say so after the next one shows.
+     */
+    fun setActivityVisible(who: Any, visible: Boolean) {
+        if (visible) {
+            screen = who
+            main.removeCallbacks(openCheck)
+        } else {
+            if (screen !== who) return
+            screen = null
+            askedByHand = false
+        }
+        screenCloses = false
         pushStatus()
     }
+
+    /** [who] is about to close, though it shows for a moment longer: a stream that starts meanwhile opens another. */
+    fun screenCloses(who: Any) {
+        if (screen === who) screenCloses = true
+    }
+
+    /** Back hid the session: a screen that came for a code goes with it. */
+    val hidden: Boolean get() = userHid
 
     /**
      * Back on the receiver screen: it goes, the session goes on (a mirrored screen keeps decoding, headless) and does
@@ -351,7 +377,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
 
     /** Brings the receiver screen up for [t], if the launch policy says so. Main thread. */
     private fun openScreen(t: Trigger) {
-        if (state != State.RUNNING || !ReceiverScreen.opens(t, activityVisible, userHid)) return
+        if (state != State.RUNNING || !ReceiverScreen.opens(t, activityVisible && !screenCloses, userHid)) return
         // Allowed while GlassOS has a window on screen (the home, this screen) or holds Display over other apps;
         // otherwise Android 10 and later drop the start without an error, and the session goes on headless.
         try {
@@ -371,7 +397,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
             (if (overlay) "" else ", no Display over other apps") + "): the session goes on without it")
     }
 
-    private fun dismissPin() {
+    fun dismissPin() {
         if (session.pin == null) return
         clearPin()
         pushStatus()
@@ -533,7 +559,10 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         // hears STOPPED or STARTING, and the native stop below may take a second. Waits for a frame being decoded.
         videoRenderer.stopSession()
         main.removeCallbacks(openCheck)
+        main.removeCallbacks(pinExpires)
         userHid = false
+        // A sender at volume 0: the TV gets its own volume back below, so the sound ends first.
+        if (serverPreZeroIdx > 0) audioRenderer.stop()
         audioRenderer.detachEngine()
         nativeHandle = 0L
         // On the worker, after any start still in progress there.
@@ -547,8 +576,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         mediaSession?.isActive = false
         coverArt = null
         session.reset()
-        clientVol = null
-        clientVolDriveEnd()
+        forgetClientVol()
         port = 0
     }
 
@@ -658,6 +686,12 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         main.post { if (g == generation) block() }
     }
 
+    /**
+     * [onMain] for what came with the audio stream. Its thread ends only after onConnectionDestroy, so the last of it
+     * can come once the sender is gone: then it is nobody's (a volume of 0 would stay on the TV).
+     */
+    private inline fun onSender(crossinline block: () -> Unit) = onMain { if (session.connections > 0) block() }
+
     private fun debuggable() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     private fun audioConfig(c: AirPlayConfig) = AudioConfig(
@@ -712,7 +746,8 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         audioRenderer.start()
         audioRenderer.setFormat(ct, spf)
         onMain {
-            clearPin()
+            if (session.pinDone) clearPin()
+            session.audioStarts(music = !usingScreen)
             if (!usingScreen) {
                 setPlaying(true)
                 // pure music streaming (not screen mirroring audio)
@@ -724,12 +759,13 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     }
 
     override fun onVideoSize(srcW: Float, srcH: Float, w: Float, h: Float) {
-        if (w > 0 && h > 0) videoRenderer.setResolution(w.toInt(), h.toInt())
+        val size = Session.videoSize(w, h)
+        if (size != null) videoRenderer.setResolution(size.first, size.second)
         onMain {
-            clearPin()
-            if (w > 0 && h > 0) {
-                session.videoWidth = w.toInt()
-                session.videoHeight = h.toInt()
+            if (session.pinDone) clearPin()
+            if (size != null) {
+                session.videoWidth = size.first
+                session.videoHeight = size.second
                 session.mirrorSized = true
             }
             pushStatus()
@@ -738,28 +774,38 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     }
 
     override fun onClientVolume(db: Float) {
-        val frac = dbToFrac(db)
+        // A run being shut down has given the TV its volume back already.
+        if (nativeRun != generation) return
+        val frac = SenderVolume.dbToFrac(db) ?: return
         clientVol = frac
         Log.d(TAG, "sender volume ${db}dB, frac $frac")
         onMain {
-            val driving = clientVolTarget >= 0f
-            if (driving) clientVolStep()
-            if (!driving || !syncClientVol) applyClientVol()
+            // Set again in order with the connections: the end of the last one forgets it, and one that comes after
+            // that is nobody's (onSender): kept, it would be the next sender's.
+            clientVol = if (session.connections > 0) frac else null
+            if (clientVol != null) {
+                val driving = clientVolTarget >= 0f
+                if (driving) clientVolStep()
+                if (!driving || !syncClientVol) applyClientVol()
+            }
         }
     }
 
     override fun onClientVolumeQuery(): Float {
-        val db = fracToDb(clientVolExpected())
+        val db = SenderVolume.fracToDb(clientVolExpected())
         Log.d(TAG, "sender volume query -> ${db}dB")
         return db
     }
 
-    override fun onAudioTeardown() = onMain { setPlaying(false) }
+    override fun onAudioTeardown() = onMain {
+        session.audioEnds()
+        setPlaying(false)
+    }
 
     override fun onConnectionInit() {
         liveConnections.incrementAndGet()
         onMain {
-            session.connections++
+            session.senderCame()
             if (session.connections == 1) acquireWakeLock()
             pushStatus()
             Log.i(TAG, "sender connected (${session.connections})")
@@ -785,19 +831,20 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     }
 
     override fun onDisplayPin(pin: String) = onMain {
-        if (session.pin != pin) {
-            session.pin = pin
+        if (session.pinAsked(pin)) {
             pushStatus()
             updateNotification()
         }
-        // The PIN is only on the TV: the screen comes up for it even after Back hid the session.
-        userHid = false
+        // The device that asked may be gone, or never enter it.
+        main.removeCallbacks(pinExpires)
+        main.postDelayed(pinExpires, PIN_SHOWN_MS)
+        // The PIN is only on the TV: the screen comes up for it even after Back hid the session, until it is gone.
         openScreen(Trigger.PIN)
     }
 
     override fun onMetadata(data: ByteArray) {
         val info = TrackInfo.fromDmap(DmapParser.parse(data))
-        onMain {
+        onSender {
             session.track = info
             if (info.durationMs > 0) session.durationMs = info.durationMs
             updateMediaMetadata()
@@ -807,20 +854,20 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     }
 
     override fun onCoverArt(data: ByteArray) {
-        val bmp = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return
-        onMain {
+        val bmp = CoverArt.decode(data) ?: return
+        onSender {
             coverArt = bmp
             updateMediaMetadata()
             notifyCover()
         }
     }
 
-    override fun onProgress(start: Long, curr: Long, end: Long) = onMain {
+    override fun onProgress(start: Long, curr: Long, end: Long) = onSender {
         if (session.progress(start, curr, end)) updatePlaybackState()
     }
 
     override fun onDacpId(dacpId: String, activeRemote: String) {
-        onMain { dacp?.update(dacpId, activeRemote) }
+        onSender { dacp?.update(dacpId, activeRemote) }
         Log.i(TAG, "DACP: $dacpId")
     }
 
@@ -830,9 +877,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         if (running) videoRenderer.startSession() else videoRenderer.stopSession()
         // Pushed at once: the launcher stops the scenery's video decoder before the mirror decoder starts.
         onMain {
-            session.mirrorRunning = running
-            if (!running) session.mirrorSized = false
-            setAudioOnly(!running)
+            setAudioOnly(session.mirroring(running))
             pushStatus()
             Log.i(TAG, if (running) "mirroring starts" else "mirroring ends")
             if (running) openScreen(Trigger.MIRROR_START)
@@ -864,20 +909,17 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         releaseWakeLock()
         coverArt = null
         dacp?.reset()
-        clientVol = null
-        clientVolDriveEnd()
-        if (serverPreZeroIdx >= 0) {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, serverPreZeroIdx, 0)
-            serverPreZeroIdx = -1
-        }
-        applyClientVol()
+        forgetClientVol()
         mediaSession?.isActive = false
         updateNotification()
     }
 
+    private val pinExpires = Runnable { dismissPin() }
+
     private fun clearPin() {
+        main.removeCallbacks(pinExpires)
         if (session.pin == null) return
-        session.pin = null
+        session.pinCleared()
         updateNotification()
     }
 
@@ -942,7 +984,9 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     private fun applyClientVol() {
         val frac = clientVol
         if (!syncClientVol) {
-            setClientGain(clientGain(frac ?: 1f))
+            setClientGain(SenderVolume.gain(frac ?: 1f))
+            // Switched off while the sender's volume was 0: from here on only the gain follows it.
+            restoreServerVol()
             return
         }
         setClientGain(1f)
@@ -951,6 +995,25 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         val idx = serverVolIdx(frac)
         serverPreZeroIdx = if (idx == 0) (if (serverPreZeroIdx < 0) cur else serverPreZeroIdx) else -1
         if (idx != cur) {
+            pendingServerVolEchoes++
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
+        }
+    }
+
+    /** The senders left, or the receiver stops with one connected: neither volume is theirs any more. */
+    private fun forgetClientVol() {
+        clientVol = null
+        clientVolDriveEnd()
+        restoreServerVol()
+        applyClientVol()
+    }
+
+    /** Gives the TV back the volume it had before a sender set it to 0, unless somebody has turned it up since. */
+    private fun restoreServerVol() {
+        val idx = serverPreZeroIdx
+        serverPreZeroIdx = -1
+        if (idx > 0 && audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+            // The next sender may be there when the system reports it: nobody pressed a volume key.
             pendingServerVolEchoes++
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
         }
@@ -1144,15 +1207,12 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         private const val FALLBACK_MAC = "fallback_mac_address"
         private const val RESTART_DEBOUNCE_MS = 500L
         private const val EXIT_DELAY_MS = 300L
+        /** How long a code shows that nobody enters. Asking again shows it again. */
+        private const val PIN_SHOWN_MS = 180_000L
         /** How long a started receiver screen may take to report itself visible before it counts as refused. */
         private const val OPEN_CHECK_MS = 2_000L
         private const val CLIENT_VOL_EPS = 0.033f
         private const val CLIENT_VOL_MAX_STEPS = 32
         private const val CLIENT_VOL_TIMEOUT_MS = 800L
-
-        // airplay volume is linear in dB along sender slider
-        private fun dbToFrac(db: Float) = if (db <= -144f) 0f else ((db + 30f) / 30f).coerceIn(0f, 1f)
-        private fun fracToDb(frac: Float) = if (frac <= 0f) -144f else -30f + 30f * frac
-        private fun clientGain(frac: Float) = if (frac <= 0f) 0f else 10f.pow(fracToDb(frac) / 20f)
     }
 }

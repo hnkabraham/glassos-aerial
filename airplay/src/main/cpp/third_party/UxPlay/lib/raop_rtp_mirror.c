@@ -13,6 +13,8 @@
  *
  *==================================================================
  * modified by fduncanh 2021-2023
+ * Modified in 2026 by GlassOS Aerial; see patches/UxPlay/ and THIRD_PARTY_NOTICES.md
+ * for what changed and when.
  */
 
 #include "raop_rtp_mirror.h"
@@ -27,6 +29,7 @@
 #include <winsock2.h>
 #else
 #include <netinet/tcp.h>
+#include <poll.h>
 #endif
 
 #include "raop.h"
@@ -88,6 +91,7 @@ struct raop_rtp_mirror_s {
 
     /* mirror buffer for decryption */
     mirror_buffer_t *buffer;
+    uint64_t stream_connection_id;    /* GlassOS: what its key was made from */
 
     /* Remote address as sockaddr */
     struct sockaddr_storage remote_saddr;
@@ -155,12 +159,14 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
         return NULL;
     }
     if (raop_rtp_mirror_parse_remote(raop_rtp_mirror, remote, remotelen) < 0) {
+        mirror_buffer_destroy(raop_rtp_mirror->buffer);
         free(raop_rtp_mirror);
         return NULL;
     }
     raop_rtp_mirror->running = 0;
     raop_rtp_mirror->joined = 1;
     raop_rtp_mirror->flush = NO_FLUSH;
+    raop_rtp_mirror->mirror_data_sock = -1;
 
     MUTEX_CREATE(raop_rtp_mirror->run_mutex);
     return raop_rtp_mirror;
@@ -169,10 +175,98 @@ raop_rtp_mirror_t *raop_rtp_mirror_init(logger_t *logger, raop_callbacks_t *call
 void
 raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamConnectionID)
 {
+    /* GlassOS: a new key is for a new stream. End the one before, which may be decrypting with the old key: a sender
+     * may set up a stream again without a TEARDOWN, after its data connection was closed. */
+    raop_rtp_mirror_stop(raop_rtp_mirror);
+    raop_rtp_mirror->stream_connection_id = *streamConnectionID;
     mirror_buffer_init_aes(raop_rtp_mirror->buffer, streamConnectionID);
 }
 
 #define RAOP_PACKET_LEN 32768
+
+/* GlassOS: the largest payload a packet may announce. A detailed 4K picture stays well below it. */
+#define MIRROR_PAYLOAD_MAX (8 * 1024 * 1024)
+
+/* GlassOS: how much of a unit is worth converting to hex: a log message holds 4095 characters */
+#define LOG_BYTES(len) ((len) < 1300 ? (len) : 1300)
+
+/* GlassOS: a connection from another address than the sender's gets the stream only if none came from the sender's in
+ * this time (ms) */
+#define MIRROR_OTHER_ADDRESS_WAIT 2000
+
+/* GlassOS: what a new data connection needs (this was in the thread); false if it is of no use */
+static bool
+raop_rtp_mirror_prepare_socket(raop_rtp_mirror_t *raop_rtp_mirror, int fd)
+{
+    // We're calling recv for a certain amount of data, so we need a timeout
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 5000;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, CAST &tv, sizeof(tv)) < 0) {
+        int sock_err = SOCKET_GET_ERROR();
+        logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                   "raop_rtp_mirror could not set stream socket timeout %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+        /* GlassOS: one that was reset by now does not end the stream (macOS reports that here) */
+        return false;
+    }
+
+    int option = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, CAST &option, sizeof(option)) < 0) {
+        int sock_err = SOCKET_GET_ERROR();
+        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+                   "raop_rtp_mirror could not set stream socket keepalive %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+    }
+    option = 60;
+    if (setsockopt(fd, SOL_TCP, TCP_KEEPIDLE, CAST &option, sizeof(option)) < 0) {
+        int sock_err = SOCKET_GET_ERROR();
+        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+                   "raop_rtp_mirror could not set stream socket keepalive time %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+    }
+/* OpenBSD does not have these options.  */
+#ifndef __OpenBSD__
+    option = 10;
+    if (setsockopt(fd, SOL_TCP, TCP_KEEPINTVL, CAST &option, sizeof(option)) < 0) {
+        int sock_err = SOCKET_GET_ERROR();
+        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+                   "raop_rtp_mirror could not set stream socket keepalive interval %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+    }
+    option = 6;
+    if (setsockopt(fd, SOL_TCP, TCP_KEEPCNT, CAST &option, sizeof(option)) < 0) {
+        int sock_err = SOCKET_GET_ERROR();
+        logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+                   "raop_rtp_mirror could not set stream socket keepalive probes %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+    }
+#endif /* !__OpenBSD__ */
+    return true;
+}
+
+/* GlassOS: whether the other end has closed a connection, also when what it sent before was not read yet */
+#if defined(__linux__) && !defined(POLLRDHUP)
+#define POLLRDHUP 0x2000    /* in glibc only with _GNU_SOURCE */
+#elif !defined(POLLRDHUP)
+#define POLLRDHUP 0         /* POLLHUP says it there */
+#endif
+static bool
+socket_is_closed(int fd)
+{
+    struct pollfd pfd = { fd, POLLIN | POLLRDHUP, 0 };
+    return poll(&pfd, 1, 0) == 1 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL));
+}
+
+/* GlassOS: ends a data connection, with what had come of its packet */
+static void
+raop_rtp_mirror_drop_stream(int *stream_fd, unsigned char **payload, bool *have_header, unsigned int *readstart)
+{
+    if (*stream_fd != -1) {
+        CLOSESOCKET(*stream_fd);
+        *stream_fd = -1;
+    }
+    free(*payload);
+    *payload = NULL;
+    *have_header = false;
+    *readstart = 0;
+}
+
 /**
  * Mirror
  */
@@ -188,6 +282,8 @@ raop_rtp_mirror_thread(void *arg)
     bool prepend_sps_pps = false;
     int sps_pps_len = 0;
     unsigned char* payload = NULL;
+    int payload_size = 0;
+    bool have_header = false;    /* GlassOS: packet[] is complete, what comes next is its payload (may be empty) */
     unsigned int readstart = 0;
     bool conn_reset = false;
     uint64_t ntp_timestamp_nal = 0;
@@ -204,7 +300,18 @@ raop_rtp_mirror_thread(void *arg)
     bool unsupported_codec = false;
     bool video_stream_suspended = false;
     bool first_packet = true;
+    /* GlassOS: anybody on the network can connect to the data port, and the first one got the stream. It belongs to the
+     * address of the RTSP connection now. A sender with two addresses may use its other one: that waits in other_fd,
+     * and is used if the sender's own does not come. Once it has come, no other address gets in. */
+    bool sender_seen = false;
+    int other_fd = -1;
+    const uint64_t listening_since = raop_ntp_get_steady_time();
     
+    /* GlassOS: called from here, not from raop_rtp_mirror_start: no lock is held, and it comes before the other one */
+    if (raop_rtp_mirror->callbacks.mirror_video_running) {
+        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
+    }
+
     while (1) {
         fd_set rfds;
         struct timeval tv;
@@ -223,12 +330,21 @@ raop_rtp_mirror_thread(void *arg)
         /* Get the correct nfds value and set rfds */
         FD_ZERO(&rfds);
         int nfds = 0;
-        if (stream_fd == -1) {
+        if (stream_fd == -1 && other_fd != -1 &&
+            raop_ntp_get_steady_time() - listening_since > MIRROR_OTHER_ADDRESS_WAIT * 1000000ull) {
+            logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror: the data comes from another address");
+            stream_fd = other_fd;
+            other_fd = -1;
+        }
+        if (stream_fd == -1 || !sender_seen) {
             FD_SET(raop_rtp_mirror->mirror_data_sock, &rfds);
             nfds = raop_rtp_mirror->mirror_data_sock+1;
-        } else {
+        }
+        if (stream_fd != -1) {
             FD_SET(stream_fd, &rfds);
-            nfds = stream_fd+1;
+            if (nfds <= stream_fd) {
+                nfds = stream_fd+1;
+            }
         }
         int ret = select(nfds, &rfds, NULL, NULL, &tv);
         if (ret == 0) {
@@ -236,94 +352,149 @@ raop_rtp_mirror_thread(void *arg)
             continue;
         } else if (ret == -1) {
             int sock_err = SOCKET_GET_ERROR();
+            if (sock_err == SOCKET_ERRORNAME(EINTR)) continue;
             logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
                        "raop_rtp_mirror error in select %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
             break;
         }
 
-        if (stream_fd == -1 &&
-	    (raop_rtp_mirror && raop_rtp_mirror->mirror_data_sock >= 0) &&
-            FD_ISSET(raop_rtp_mirror->mirror_data_sock, &rfds)) {
+        if (FD_ISSET(raop_rtp_mirror->mirror_data_sock, &rfds)) {
             struct sockaddr_storage saddr;
-            socklen_t saddrlen = 0;
+            socklen_t saddrlen = sizeof(saddr);
             logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror accepting client");
-            saddrlen = sizeof(saddr);
-            stream_fd = accept(raop_rtp_mirror->mirror_data_sock, (struct sockaddr *)&saddr, &saddrlen);
-            if (stream_fd == -1) {
+            int fd = accept(raop_rtp_mirror->mirror_data_sock, (struct sockaddr *)&saddr, &saddrlen);
+            if (fd == -1) {
                 int sock_err = SOCKET_GET_ERROR();
                 logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
                            "raop_rtp_mirror error in accept %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                /* GlassOS: a connection that was gone before it was accepted does not end the stream */
+                if (sock_err == SOCKET_ERRORNAME(ECONNABORTED)) continue;
                 break;
             }
-
-            // We're calling recv for a certain amount of data, so we need a timeout
-            struct timeval tv;
-            tv.tv_sec = 0;
-            tv.tv_usec = 5000;
-            if (setsockopt(stream_fd, SOL_SOCKET, SO_RCVTIMEO, CAST &tv, sizeof(tv)) < 0) {
-                int sock_err = SOCKET_GET_ERROR();
-                logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
-                           "raop_rtp_mirror could not set stream socket timeout %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                break;
+            bool from_sender = raop_ntp_is_sender_address(raop_rtp_mirror->ntp, &saddr);
+            if (other_fd != -1 && socket_is_closed(other_fd)) {
+                CLOSESOCKET(other_fd);
+                other_fd = -1;
             }
-
-            int option = 1;
-            if (setsockopt(stream_fd, SOL_SOCKET, SO_KEEPALIVE, CAST &option, sizeof(option)) < 0) {
-                int sock_err = SOCKET_GET_ERROR();
-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
-                           "raop_rtp_mirror could not set stream socket keepalive %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+            if (stream_fd != -1 && socket_is_closed(stream_fd)) {
+                /* the sender, on its other address, may be back before the end of its last connection was read */
+                raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
             }
-            option = 60;
-            if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPIDLE, CAST &option, sizeof(option)) < 0) {
-                int sock_err = SOCKET_GET_ERROR();
-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
-                           "raop_rtp_mirror could not set stream socket keepalive time %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+            if ((!from_sender && (sender_seen || stream_fd != -1 || other_fd != -1)) ||
+                !raop_rtp_mirror_prepare_socket(raop_rtp_mirror, fd)) {
+                CLOSESOCKET(fd);
+            } else if (!from_sender) {
+                other_fd = fd;
+            } else {
+                /* the sender itself: what another address began ends here */
+                if (other_fd != -1) {
+                    CLOSESOCKET(other_fd);
+                    other_fd = -1;
+                }
+                if (stream_fd != -1) {
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                }
+                if (!sender_seen) {
+                    /* nothing stays of its packets: keystream, codec, parameter sets, time */
+                    mirror_buffer_init_aes(raop_rtp_mirror->buffer, &raop_rtp_mirror->stream_connection_id);
+                    codec = VIDEO_CODEC_UNKNOWN;
+                    h265_video = false;
+                    conn_reset = false;
+                    free(sps_pps);
+                    sps_pps = NULL;
+                    prepend_sps_pps = false;
+                    first_packet = true;
+                }
+                sender_seen = true;
+                stream_fd = fd;
+                continue;    /* rfds is for the old one */
             }
-/* OpenBSD does not have these options.  */
-#ifndef __OpenBSD__
-            option = 10;
-            if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPINTVL, CAST &option, sizeof(option)) < 0) {
-                int sock_err = SOCKET_GET_ERROR();
-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
-                           "raop_rtp_mirror could not set stream socket keepalive interval %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-            }
-            option = 6;
-            if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPCNT, CAST &option, sizeof(option)) < 0) {
-                int sock_err = SOCKET_GET_ERROR();
-                logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
-                           "raop_rtp_mirror could not set stream socket keepalive probes %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-            }
-#endif /* !__OpenBSD__ */
-            readstart = 0;
+            /* the connection in use is still read this time round: others that keep connecting do not hold it up */
         }
 
         if (stream_fd != -1 && FD_ISSET(stream_fd, &rfds)) {
 
+            /* GlassOS: one recv each time round, here and for the payload: a sender that sends single bytes must not
+             * keep this thread from seeing that it has to stop */
+
             // The first 128 bytes are some kind of header for the payload that follows
-            while (payload == NULL && readstart < 128) {
+            if (!have_header) {
                 unsigned char* pos  = packet + readstart;
                 ret = recv(stream_fd, CAST pos, 128 - readstart, 0);
-                if (ret <= 0) break;
+                if (ret == 0) {
+                    logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
+                               "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
+                    /* GlassOS: close our end too, then wait for another connection */
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                    continue;
+                } else if (ret == -1) {
+                    int sock_err = SOCKET_GET_ERROR();
+                    if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK) ||
+                        sock_err == SOCKET_ERRORNAME(EINTR)) continue; // Timeouts can happen even if the connection is fine
+                    if (!sender_seen) {
+                        raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                        continue;    /* GlassOS: not the sender's own connection, which may still come */
+                    }
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                               "raop_rtp_mirror error  in header recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                    if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
+                    break;
+                }
                 readstart = readstart + ret;
+                if (readstart < 128) continue;
+                readstart = 0;
+
+                /*packet[0:3] contains the payload size */
+                uint32_t announced = byteutils_get_int(packet, 0);
+                if (announced <= MIRROR_PAYLOAD_MAX) {
+                    payload = malloc(announced ? announced : 1);
+                }
+                if (!payload) {
+                    /* GlassOS: without the payload the next packet cannot be found either */
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                               "raop_rtp_mirror: no room for a payload of %u bytes, closing the connection", announced);
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                    continue;
+                }
+                payload_size = (int) announced;
+                have_header = true;
+
+                ntp_timestamp_raw = byteutils_get_long(packet, 8);
+                ntp_timestamp_remote = raop_ntp_timestamp_to_nano_seconds(ntp_timestamp_raw, false);
+                if (first_packet) {
+                    uint64_t offset  = raop_ntp_get_local_time() - ntp_timestamp_remote;
+                    raop_ntp_set_video_arrival_offset(raop_rtp_mirror->ntp, &offset);
+                    first_packet = false;
+                }
             }
 
-            if (payload == NULL && ret == 0) {
-                logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
-                           "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
-                FD_CLR(stream_fd, &rfds);
-                stream_fd = -1;
-                continue;
-            } else if (payload == NULL && ret == -1) {
-                int sock_err = SOCKET_GET_ERROR();
-                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
-                logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
-                           "raop_rtp_mirror error  in header recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;; 
-                break;
+            if ((int) readstart < payload_size) {
+                // Payload data
+                unsigned char *pos = payload + readstart;
+                ret = recv(stream_fd, CAST pos, payload_size - readstart, 0);
+                if (ret == 0) {
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror tcp socket was closed by client (recv returned 0)");
+                    if (!sender_seen) {
+                        raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                        continue;    /* GlassOS: the sender's own connection may still come */
+                    }
+                    break;
+                } else if (ret == -1) {
+                    int sock_err = SOCKET_GET_ERROR();
+                    if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK) ||
+                        sock_err == SOCKET_ERRORNAME(EINTR)) continue; // Timeouts can happen even if the connection is fine
+                    if (!sender_seen) {
+                        raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                        continue;    /* GlassOS: as above */
+                    }
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror error in recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                    if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
+                    break;
+                }
+                readstart = readstart + ret;
+                if ((int) readstart < payload_size) continue;
             }
 
-            /*packet[0:3] contains the payload size */
-            int payload_size = byteutils_get_int(packet, 0);
             char packet_description[13] = {0};
             char *p = packet_description;
             int n = sizeof(packet_description);
@@ -331,13 +502,6 @@ raop_rtp_mirror_thread(void *arg)
                 snprintf(p, n, "%2.2x ", (unsigned int) packet[i]);
                 n -= 3;
                 p += 3;
-            }
-            ntp_timestamp_raw = byteutils_get_long(packet, 8);
-            ntp_timestamp_remote = raop_ntp_timestamp_to_nano_seconds(ntp_timestamp_raw, false);
-            if (first_packet) {
-	        uint64_t offset  = raop_ntp_get_local_time() - ntp_timestamp_remote;
-                raop_ntp_set_video_arrival_offset(raop_rtp_mirror->ntp, &offset);
-                first_packet = false;
             }
 
             /* packet[4] + packet[5] identify the payload type:   values seen are:               *
@@ -365,30 +529,6 @@ raop_rtp_mirror_thread(void *arg)
             /* Unencrypted SPS/PPS packets also have image-size data in (parts of) packet[16:127] */
 
             /* "streaming report" packets have no timestamp in packet[8:15] */
-
-            if (payload == NULL) {
-                payload = malloc(payload_size);
-                readstart = 0;
-            }
-
-            while ((int) readstart < payload_size) {
-                // Payload data
-                unsigned char *pos = payload + readstart;
-                ret = recv(stream_fd, CAST pos, payload_size - readstart, 0);
-                if (ret <= 0) break;
-                readstart = readstart + ret;
-            }
-
-            if (ret == 0) {
-                logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror tcp socket was closed by client (recv returned 0)");
-                break;
-            } else if (ret == -1) {
-                int sock_err = SOCKET_GET_ERROR();
-                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
-                logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror error in recv: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-                if (errno == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
-                break;
-            }
 
             switch (packet[4]) {
             case  0x00:
@@ -436,20 +576,22 @@ raop_rtp_mirror_thread(void *arg)
                         prepend_sps_pps = false;
                 }
 		
+                int prepend_len = (prepend_sps_pps ? sps_pps_len : 0);
+                if (payload_size + prepend_len == 0) {
+                    break;    /* GlassOS: an empty packet, and nothing to put in front of it */
+                }
+                payload_out = (unsigned char*) malloc(payload_size + prepend_len);
+                if (!payload_out) {
+                    /* GlassOS: drop the frame, but decrypt it in place: the keystream goes on with the next one */
+                    logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror: no memory for a frame of %d bytes", payload_size);
+                    mirror_buffer_decrypt(raop_rtp_mirror->buffer, payload, payload, payload_size);
+                    break;
+                }
+                payload_decrypted = payload_out + prepend_len;
                 if (prepend_sps_pps) {
-                    assert(sps_pps);
-                    payload_out = (unsigned char*) malloc(payload_size + sps_pps_len);
-                    if (!payload_out) {
-                        printf("Memory allocation failed (payload_out)\n");
-                        exit(1);
-                    }
-                    payload_decrypted = payload_out + sps_pps_len;
                     memcpy(payload_out, sps_pps, sps_pps_len);
                     free (sps_pps);
                     sps_pps = NULL;
-                } else {
-                    payload_out = (unsigned char*)  malloc(payload_size);
-                    payload_decrypted = payload_out;
                 }
                 // Decrypt data: AES-CTR encryption/decryption  does not change the size of the data
                 mirror_buffer_decrypt(raop_rtp_mirror->buffer, payload, payload_decrypted, payload_size);
@@ -460,17 +602,23 @@ raop_rtp_mirror_thread(void *arg)
                 int nalu_size = 0;
                 int nalus_count = 0;
                 while (nalu_size < payload_size) {
+                    /* GlassOS: less than a length is left */
+                    if (payload_size - nalu_size < 4) {
+                        valid_data = false;
+                        break;
+                    }
                     int nc_len = byteutils_get_int_be(payload_decrypted, nalu_size);
                     /* nc_len is read from the payload, so it is only a
                      * length if the unit it claims fits in what is left. */
-                    if (nc_len < 0 || nalu_size + 4 > payload_size ||
-                        nc_len > payload_size - nalu_size - 4) {
+                    if (nc_len < 0 || nc_len > payload_size - nalu_size - 4) {
                         valid_data = false;
                         break;
                     }
                     memcpy(payload_decrypted + nalu_size, nal_start_code, 4);
                     nalu_size += 4;
                     nalus_count++;
+                    /* GlassOS: a unit without bytes has no type, and may be the end of the payload */
+                    if (nc_len == 0) continue;
                     /* first bit of h264 nalu MUST be 0 ("forbidden_zero_bit") */
                     if (payload_decrypted[nalu_size] & 0x80) {
                         valid_data = false;
@@ -498,7 +646,7 @@ raop_rtp_mirror_thread(void *arg)
                             break;
                         case 6:
                             if (logger_debug) {
-                                char *str = utils_data_to_string(payload_decrypted + nalu_size, nc_len, 16); 
+                                char *str = utils_data_to_string(payload_decrypted + nalu_size, LOG_BYTES(nc_len), 16); 
                                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror SEI NAL size = %d", nc_len);		
                                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                                            "raop_rtp_mirror h264 Supplemental Enhancement Information:\n%s", str);
@@ -507,7 +655,7 @@ raop_rtp_mirror_thread(void *arg)
                             break;
                         case 7:
                             if (logger_debug) {
-                                char *str = utils_data_to_string(payload_decrypted + nalu_size, nc_len, 16); 
+                                char *str = utils_data_to_string(payload_decrypted + nalu_size, LOG_BYTES(nc_len), 16); 
                                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror SPS NAL size = %d", nc_len);		
                                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                                            "raop_rtp_mirror h264 Sequence Parameter Set:\n%s", str);
@@ -516,7 +664,7 @@ raop_rtp_mirror_thread(void *arg)
                             break;
                         case 8:
                             if (logger_debug) {
-                                char *str = utils_data_to_string(payload_decrypted + nalu_size, nc_len, 16); 
+                                char *str = utils_data_to_string(payload_decrypted + nalu_size, LOG_BYTES(nc_len), 16); 
                                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "raop_rtp_mirror PPS NAL size = %d", nc_len);		
                                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                                            "raop_rtp_mirror h264 Picture Parameter Set :\n%s", str);
@@ -627,10 +775,12 @@ raop_rtp_mirror_thread(void *arg)
                     free(sps_pps);
                     sps_pps = NULL;
                 }
+                /* GlassOS: nothing to prepend to the next frame, unless this packet turns out to be a good one */
+                prepend_sps_pps = false;
                 /* test for a H265 VPS/SPS/PPS */
                 unsigned char hvc1[] = { 0x68, 0x76, 0x63, 0x31 };
 
-                if (!memcmp(payload + 4, hvc1, 4)) {
+                if (payload_size >= 8 && !memcmp(payload + 4, hvc1, 4)) {
                     /* hvc1 HECV detected */
                     if (codec == VIDEO_CODEC_UNKNOWN) {
                         codec = VIDEO_CODEC_H265;
@@ -651,14 +801,23 @@ raop_rtp_mirror_thread(void *arg)
                     unsigned char sps_start_code[] = { 0xa1, 0x00, 0x01, 0x00 };
                     unsigned char pps_start_code[] = { 0xa2, 0x00, 0x01, 0x00 };
 
+                    /* GlassOS: each set has 5 bytes (type, 00 01, a 16 bit length) and its data. What is left of the
+                     * payload must hold them. */
+                    int left = payload_size - 0x75;
+                    if (left < 5) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (%d bytes)", payload_size);
+                        raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
+                        break;
+                    }
                     unsigned char * ptr = payload + 0x75;
  
-                    if (memcmp(ptr, vps_start_code, 4)) {
+                    if (memcmp(ptr, vps_start_code, 4) || byteutils_get_short_be(ptr, 3) > left - 5) {
                         logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (VPS)");
                         raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
                         break;
                     }
-                    short vps_size = byteutils_get_short_be(ptr, 3);
+                    uint16_t vps_size = byteutils_get_short_be(ptr, 3);
+                    left -= 5 + vps_size;
                     ptr += 5;
                     unsigned char *vps = ptr;
                     if (logger_debug) {
@@ -667,12 +826,13 @@ raop_rtp_mirror_thread(void *arg)
                         free(str);
                     }
                     ptr += vps_size;
-                    if (memcmp(ptr, sps_start_code, 4)) {
+                    if (left < 5 || memcmp(ptr, sps_start_code, 4) || byteutils_get_short_be(ptr, 3) > left - 5) {
                         logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (SPS)");
                         raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
                         break;
                     }
-                    short sps_size = byteutils_get_short_be(ptr, 3);
+                    uint16_t sps_size = byteutils_get_short_be(ptr, 3);
+                    left -= 5 + sps_size;
                     ptr += 5;
                     unsigned char *sps = ptr;
                     if (logger_debug) {
@@ -681,12 +841,12 @@ raop_rtp_mirror_thread(void *arg)
                         free(str);
                     }
                     ptr += sps_size;
-                    if (memcmp(ptr, pps_start_code, 4)) {
+                    if (left < 5 || memcmp(ptr, pps_start_code, 4) || byteutils_get_short_be(ptr, 3) > left - 5) {
                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "non-conforming HEVC VPS/SPS/PPS payload (PPS)");			
                         raop_rtp_mirror->callbacks.video_pause(raop_rtp_mirror->callbacks.cls);
                         break;
                     }
-                    short pps_size = byteutils_get_short_be(ptr, 3);
+                    uint16_t pps_size = byteutils_get_short_be(ptr, 3);
                     ptr += 5;
                     unsigned char *pps = ptr;
                     if (logger_debug) {
@@ -697,7 +857,7 @@ raop_rtp_mirror_thread(void *arg)
 
                     sps_pps_len = vps_size + sps_size + pps_size + 12;
                     sps_pps = (unsigned char*) malloc(sps_pps_len);
-                    assert(sps_pps);
+                    if (!sps_pps) break;
                     ptr = sps_pps;
                     memcpy(ptr, nal_start_code, 4);
                     ptr += 4;
@@ -711,6 +871,22 @@ raop_rtp_mirror_thread(void *arg)
                     ptr += 4;
                     memcpy(ptr, pps, pps_size);
                 } else {
+                    /* GlassOS: 6 bytes, the SPS with a 16 bit length, the number of PPS, the PPS with a 16 bit length.
+                     * A payload that does not hold what its lengths say is dropped. */
+                    uint16_t sps_size = 0, pps_size = 0;
+                    int remainder = payload_size - 11;
+                    if (remainder >= 0) {
+                        sps_size = byteutils_get_short_be(payload, 6);
+                        remainder -= sps_size;
+                    }
+                    if (remainder >= 0) {
+                        pps_size = byteutils_get_short_be(payload, sps_size + 9);
+                        remainder -= pps_size;
+                    }
+                    if (remainder < 0) {
+                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, " pps_sps error: packet remainder size = %d < 0", remainder);
+                        break;
+                    }
                     if (codec == VIDEO_CODEC_UNKNOWN) {
                         codec = VIDEO_CODEC_H264;
                         h265_video = false;
@@ -726,9 +902,7 @@ raop_rtp_mirror_thread(void *arg)
                         conn_reset = true;
                         break;
                     }
-                    short sps_size = byteutils_get_short_be(payload,6);
                     unsigned char *sequence_parameter_set = payload + 8;
-                    short pps_size = byteutils_get_short_be(payload, sps_size + 9);
                     unsigned char *picture_parameter_set = payload + sps_size + 11;
                     int data_size = 6;
                     if (logger_debug) {
@@ -745,20 +919,18 @@ raop_rtp_mirror_thread(void *arg)
                         logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "raop_rtp_mirror h264 Picture Parameter Set:\n%s", str);
                         free(str);
                     }
-                    data_size = payload_size - sps_size - pps_size - 11; 
+                    data_size = remainder;
                     if (data_size > 0 && logger_debug) {
-                        char *str = utils_data_to_string (picture_parameter_set + pps_size, data_size, 16);
+                        char *str = utils_data_to_string (picture_parameter_set + pps_size, LOG_BYTES(data_size), 16);
                         logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "remainder size = %d", data_size);
                         logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "remainder of SPS+PPS packet:\n%s", str);
                         free(str);
-                    } else if (data_size < 0) {
-                        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, " pps_sps error: packet remainder size = %d < 0", data_size);
                     }
 
                     // Copy the sps and pps into a buffer to prepend to the next NAL unit.
                     sps_pps_len = sps_size + pps_size + 8;
                     sps_pps = (unsigned char*) malloc(sps_pps_len);
-                    assert(sps_pps);
+                    if (!sps_pps) break;
                     memcpy(sps_pps, nal_start_code, 4);
                     memcpy(sps_pps + 4, sequence_parameter_set, sps_size);
                     memcpy(sps_pps + sps_size + 4, nal_start_code, 4); 
@@ -807,16 +979,18 @@ raop_rtp_mirror_thread(void *arg)
                         free(str);
                         }
                     }
-                    if (plist_size) {
+                    /* GlassOS: read only when it is shown, and freed; what is no plist gives no XML */
+                    if (plist_size && raop_rtp_mirror->show_client_FPS_data) {
                         char *plist_xml = NULL;
                         uint32_t plist_len = 0;
                         plist_t root_node = NULL;
                         plist_from_bin((char *) payload, plist_size, &root_node);
-                        if (raop_rtp_mirror->show_client_FPS_data) {
-                            plist_to_xml(root_node, &plist_xml, &plist_len);
+                        plist_to_xml(root_node, &plist_xml, &plist_len);
+                        if (plist_xml) {
                             logger_log(raop_rtp_mirror->logger, LOGGER_INFO, "%s", plist_xml);
-                            free(plist_xml);
+                            plist_mem_free(plist_xml);
                         }
+                        plist_free(root_node);
                     }
                 }
                 break;
@@ -830,15 +1004,32 @@ raop_rtp_mirror_thread(void *arg)
             payload = NULL;
             memset(packet, 0, 128);
             readstart = 0;
+            have_header = false;
             if (unsupported_codec) {
+                if (!sender_seen) {
+                    /* GlassOS: that does not end the stream of the sender, whose own connection may still come */
+                    unsupported_codec = false;
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                    continue;
+                }
                 break;
             }
         }
     }
+    free(payload);
+    free(sps_pps);
+
     /* Close the stream file descriptor */
     if (stream_fd != -1) {
         CLOSESOCKET(stream_fd);
     }
+    if (other_fd != -1) {
+        CLOSESOCKET(other_fd);
+    }
+    /* GlassOS: and the port, also when the thread ends by itself: a sender would connect to it and get no further.
+     * raop_rtp_mirror_stop looks at it only after joining the thread. */
+    CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+    raop_rtp_mirror->mirror_data_sock = -1;
 
     // Ensure running reflects the actual state
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
@@ -854,8 +1045,6 @@ raop_rtp_mirror_thread(void *arg)
     }
 
     if (unsupported_codec) {
-        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
-        raop_rtp_mirror_stop(raop_rtp_mirror);
         raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
     }
 
@@ -874,7 +1063,8 @@ raop_rtp_mirror_init_socket(raop_rtp_mirror_t *raop_rtp_mirror, int use_ipv6)
     }
 
     /* Listen to the data socket if using TCP */
-    if (listen(dsock, 1) < 0) {
+    /* GlassOS: with room for one, others that keep connecting could leave none for the sender */
+    if (listen(dsock, 16) < 0) {
         goto sockets_cleanup;
     }
 
@@ -901,7 +1091,14 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
 
     assert(raop_rtp_mirror);
     assert(mirror_data_lport);
-    raop_rtp_mirror->show_client_FPS_data = show_client_FPS_data;
+
+    MUTEX_LOCK(raop_rtp_mirror->run_mutex);
+    int running = raop_rtp_mirror->running;
+    MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+    /* GlassOS: a thread that has ended by itself is joined first, or it would be in the way of the new one */
+    if (!running) {
+        raop_rtp_mirror_stop(raop_rtp_mirror);
+    }
 
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
     if (raop_rtp_mirror->running || !raop_rtp_mirror->joined) {
@@ -914,40 +1111,47 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
     }
     //use_ipv6 = 0;
      
+    raop_rtp_mirror->show_client_FPS_data = show_client_FPS_data;
     raop_rtp_mirror->mirror_data_lport = *mirror_data_lport;
     if (raop_rtp_mirror_init_socket(raop_rtp_mirror, use_ipv6) < 0) {
         logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror initializing socket failed");
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
     }
-    *mirror_data_lport = raop_rtp_mirror->mirror_data_lport;
 
     /* Create the thread and initialize running values */
     raop_rtp_mirror->running = 1;
     raop_rtp_mirror->joined = 0;
-    if (raop_rtp_mirror->callbacks.mirror_video_running) {
-        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
-    }
 
     THREAD_CREATE(raop_rtp_mirror->thread_mirror, raop_rtp_mirror_thread, raop_rtp_mirror);
-    MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
-}
-
-void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
-    assert(raop_rtp_mirror);
-
-    /* Check that we are running and thread is not
-     * joined (should never be while still running) */
-    MUTEX_LOCK(raop_rtp_mirror->run_mutex);
-    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
+    if (!raop_rtp_mirror->thread_mirror) {
+        /* GlassOS: THREAD_CREATE failed: there is nothing to join, so be stopped again */
+        logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "raop_rtp_mirror could not start its thread");
+        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+        raop_rtp_mirror->mirror_data_sock = -1;
+        raop_rtp_mirror->running = 0;
+        raop_rtp_mirror->joined = 1;
         MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
         return;
     }
+    *mirror_data_lport = raop_rtp_mirror->mirror_data_lport;
+    MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
+}
+
+/* GlassOS: may be called at any time but from the thread itself: before a start, after the thread has ended by itself,
+ * twice. Whenever there is a thread to join it is joined, and what sockets are left are closed. */
+void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
+    assert(raop_rtp_mirror);
+
+    MUTEX_LOCK(raop_rtp_mirror->run_mutex);
+    int joined = raop_rtp_mirror->joined;
     raop_rtp_mirror->running = 0;
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 
     /* Join the thread */
-    THREAD_JOIN(raop_rtp_mirror->thread_mirror);
+    if (!joined) {
+        THREAD_JOIN(raop_rtp_mirror->thread_mirror);
+    }
 
     if (raop_rtp_mirror->mirror_data_sock != -1) {
         CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);

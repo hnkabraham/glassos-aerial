@@ -201,6 +201,14 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         if (cached != null) applyApps(cached) else loadApps()
         // Scenery stops while the Screen Mirroring receiver decodes a mirrored screen (it starts nothing).
         ScreenMirroring.watch(ctx, prefs)
+        MemoryTrim.register(ctx)
+    }
+
+    /** [MemoryTrim]: Live glass's buffers (about 4 MB) go while it does not run; [syncLiveGlass] makes them again. */
+    fun trimMemory() {
+        if (liveGlass?.isRunning != false) return
+        liveGlass?.release()
+        liveGlass = null
     }
 
     fun release() {
@@ -217,6 +225,7 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         liveGlass = null
         // Screen Mirroring's status listeners, if a panel was open.
         if (::settings.isInitialized) settings.release()
+        // The overlay is removed with Control Center open when it hands over to MainActivity.
         if (::cc.isInitialized) cc.release()
         labelAnim?.cancel()
         main.removeCallbacksAndMessages(null)
@@ -642,11 +651,14 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         val src = prefs.topShelf
         if (!HeroRepo.isStale(ctx, src) || !refreshing.compareAndSet(false, true)) return
         Thread {
-            val changed = try { HeroRepo.refresh(ctx, src) } finally { refreshing.set(false) }
-            if (changed) {
-                val list = slidesFor(id)
-                ui { if (token == wallToken) hero.setSlides(list) }
-            }
+            // Nothing else catches on this thread: full storage or an odd reply would end the launcher.
+            try {
+                val changed = try { HeroRepo.refresh(ctx, src) } finally { refreshing.set(false) }
+                if (changed) {
+                    val list = slidesFor(id)
+                    ui { if (token == wallToken) hero.setSlides(list) }
+                }
+            } catch (e: Throwable) { android.util.Log.w("GlassHome", "Top Shelf titles not refreshed", e) }
         }.apply { priority = Thread.MIN_PRIORITY }.start()
     }
 
@@ -800,6 +812,8 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
     fun updateTime() {
         if (!::gear.isInitialized) return
         gear.time = CinemaClock.time(ctx)
+        // With the clock: when Glass comes to the front (after the VPN app, say) and every minute.
+        gear.vpn = Net.vpnActive(ctx)
         if (::cinemaClock.isInitialized) cinemaClock.update()
         if (cinema) positionCinemaClock()
         // The minute tick, time and time zone changes all land here: night mode follows them without a timer.
@@ -876,14 +890,45 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
 
     // ---------- Apps and grid ----------
 
-    fun loadApps() {
+    /** Callbacks for the load in flight: a newer load replaces its result, so they run when the newest is shown. */
+    private val afterLoad = ArrayList<() -> Unit>()
+    private var loadingApps = false
+
+    /** Reads the installed apps again; [then] runs on the main thread once this home shows them. Main thread only. */
+    fun loadApps(then: (() -> Unit)? = null) {
+        then?.let { afterLoad.add(it) }
+        loadingApps = true
         val token = ++appsToken
         worker.execute {
             val list = try { AppRepo.load(ctx) } catch (e: Exception) { emptyList() }
             HomeShare.apps = list
-            ui { if (token == appsToken) applyApps(list) }
+            ui {
+                if (token != appsToken) return@ui
+                loadingApps = false
+                applyApps(list)
+                val run = afterLoad.toList()
+                afterLoad.clear()
+                run.forEach { it() }
+            }
         }
     }
+
+    /**
+     * Reloads the app list when the custom icons folder changed since it was loaded. The folder is listed on the
+     * worker: this runs as Glass comes to the front, while it takes over from the overlay.
+     */
+    fun reloadAppsIfArtChanged(then: (() -> Unit)? = null) {
+        if (!worker.isShutdown) worker.execute { if (AppRepo.customArtChanged(ctx)) ui { loadApps(then) } }
+    }
+
+    /** Runs [then] once the app list is loaded: at once when it is, else after the load in flight (starting one if none is). */
+    fun whenAppsLoaded(then: () -> Unit) {
+        if (HomeShare.apps != null) { then(); return }
+        if (loadingApps) afterLoad.add(then) else loadApps(then)
+    }
+
+    /** Shows the app list another home loaded ([HomeShare.apps]), in place when the same apps are shown. */
+    fun takeApps() { HomeShare.apps?.let { applyApps(it) } }
 
     private fun applyApps(list: List<AppEntry>) {
         apps = list
@@ -904,6 +949,7 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
             } else byPkg[id] ?: continue
         }
         entries = e
+        FolderArt.keep(names.keys)
         val dock = p.dock
         val drawer = p.drawer
         // Same apps in the same places (Fire OS sends package broadcasts that change nothing shown): refresh the
@@ -913,16 +959,19 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
             if (folderPanel.isOpen) folderPanel.refresh()
             return
         }
-        // While an app is being moved the lists on screen differ from the saved ones; with the same apps installed
-        // and shown, the move carries on where it is.
+        // While an app is being moved (held OK, or picked up in Edit top row) the lists on screen differ from the
+        // saved ones; with the same apps installed and shown, the move carries on where it is.
         val shown = e.keys
-        if (movingPkg != null && dockPkgs.size + drawerPkgs.size == shown.size && shown.containsAll(dockPkgs) &&
+        val moving = movingPkg != null || pickedIndex >= 0
+        if (moving && dockPkgs.size + drawerPkgs.size == shown.size && shown.containsAll(dockPkgs) &&
             shown.containsAll(drawerPkgs)) {
             setLists(ArrayList(dockPkgs), ArrayList(drawerPkgs), refresh = true)
             return
         }
         // The app list changed under a move (an install or uninstall): the move ends unsaved.
         if (movingPkg != null) endMove()
+        // The rebuilt shelf has no picked tile; left set, the index would move whichever app is at it now.
+        pickedIndex = -1
         if (appMenu.isOpen) appMenu.close()
         dockPkgs.clear()
         dockPkgs.addAll(dock)
@@ -1404,9 +1453,9 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         hero.isFocusable = !block
     }
 
-    /** Home's tiles stay out of focus while any panel is over them. */
+    /** Home's tiles stay out of focus while any panel is over them, also one that still closes (its end syncs again). */
     private fun syncHomeBlock() {
-        blockHome(settings.isOpen || cc.isOpen || setup.isOpen || browser.isOpen || folderPanel.isOpen || appMenu.isOpen)
+        blockHome(settings.isOpen || settings.isClosing || cc.isOpen || cc.isClosing || setup.isOpen || browser.isOpen || folderPanel.isOpen || appMenu.isOpen)
     }
 
     fun focusDock() {
@@ -1461,23 +1510,32 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         if (cc.isOpen || settings.isOpen || setup.isOpen || browser.isOpen || folderPanel.isOpen) return
         leaveMove()
         if (editMode) exitEdit()
-        val from = focused()
+        // What was to follow Settings (editing the top row, the TV's own settings) would come in front of the panel.
+        settings.dropAfterClose()
+        // A panel still closing may hold the focus: it would go back to a row that no longer shows.
+        val from = when {
+            settings.isClosing && settings.hasFocus() -> gear
+            cc.isClosing && cc.hasFocus() -> cc.returnFocus
+            else -> focused()
+        }
         blockHome(true)
         cc.open(from = from)
         updateHeroRunning()
     }
 
-    fun onControlCenterClosed(returnTo: View?) {
-        blockHome(false)
-        if (!settings.isOpen && !editMode) {
-            if (returnTo != null && returnTo.isAttachedToWindow && returnTo.parent != null) returnTo.requestFocus() else focusDock()
+    /** [hadFocus]: the panel held the focus until now. Home pressed as it closed has moved it, and it stays there. */
+    fun onControlCenterClosed(returnTo: View?, hadFocus: Boolean) {
+        syncHomeBlock()
+        if (!settings.isOpen && !editMode && (hadFocus || focused() == null)) {
+            if (returnTo != null && returnTo.isShown) returnTo.requestFocus() else focusDock()
         }
         updateHeroRunning()
     }
 
-    fun onSettingsClosed() {
-        blockHome(false)
-        if (!editMode) gear.requestFocus()
+    /** Back to the pill, unless Home moved the focus meanwhile ([hadFocus] as in [onControlCenterClosed]). */
+    fun onSettingsClosed(hadFocus: Boolean) {
+        syncHomeBlock()
+        if (!editMode && (hadFocus || focused() == null)) gear.requestFocus()
         updateHeroRunning()
     }
 
@@ -1735,8 +1793,12 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
 
     fun skipScene(dir: Int) {
         if (aerial.skip(dir)) return
-        val msg = if (prefs.topShelf != HeroRepo.SRC_AERIAL) "Turn on Top Shelf > Local aerial videos for scenes"
-            else "No scene can play. Show a hidden scene in Scenery, or copy clips to Movies/GlassAerial."
+        val msg = when {
+            prefs.topShelf != HeroRepo.SRC_AERIAL -> "Turn on Top Shelf > Local aerial videos for scenes"
+            aerial.reason == SceneFilter.Reason.ALL_FAILED ->
+                "No scene can play right now. GlassOS keeps trying; choose one in Scenery to try it at once."
+            else -> "No scene can play. Show a hidden scene in Scenery, or copy clips to Movies/GlassAerial."
+        }
         Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
     }
 
@@ -2399,16 +2461,19 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         refreshUsageOrder()
         exitCinema(instant = false)
         if (setup.isOpen) return
+        // Settings or Control Center still closing has the focus until it is gone: that goes to the top row too.
         if (fromWatcher && !settings.isOpen && !cc.isOpen && !editMode && movingPkg == null && !appMenu.isOpen &&
-            !browser.isOpen && !folderPanel.isOpen) {
+            !browser.isOpen && !folderPanel.isOpen && !settings.isClosing && !cc.isClosing) {
             if (focused() == null) focusDock()
             return
         }
         if (cc.isOpen) cc.close(instant = true)
         if (appMenu.isOpen) appMenu.close()
+        // Home, not Settings, comes after a browser opened from Settings.
+        browserFromSettings = false
         if (browser.isOpen) browser.close(instant = true)
         if (folderPanel.isOpen) folderPanel.close(instant = true)
-        if (settings.isOpen) settings.close()
+        if (settings.isOpen) settings.close() else settings.dropAfterClose()
         leaveMove()
         if (editMode) exitEdit()
         lastDockIndex = 0
