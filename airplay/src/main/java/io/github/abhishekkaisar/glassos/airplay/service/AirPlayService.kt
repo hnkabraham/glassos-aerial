@@ -129,6 +129,9 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     private val activityVisible get() = screen != null
     /** That screen is closing: it cannot take up what starts now, a new one has to. */
     private var screenCloses = false
+    /** The user asked for the screen that shows, or comes, with SHOW: it does not go with a code that came later. */
+    var askedByHand = false
+        private set
     /** Back hid the receiver screen during this session: the session does not bring it back by itself. */
     private var userHid = false
     /** Debug builds: an MP4 played in as a mirror session (airplay-debug feed-mp4). */
@@ -283,6 +286,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
     override fun onShow() {
         if (state != State.RUNNING) return
         userHid = false
+        askedByHand = true
         openScreen(Trigger.SHOW)
     }
 
@@ -348,6 +352,7 @@ class AirPlayService : Service(), RaopCallbackHandler, LogListener, StatusHub.Co
         } else {
             if (screen !== who) return
             screen = null
+            askedByHand = false
         }
         screenCloses = false
         pushStatus()

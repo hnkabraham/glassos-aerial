@@ -1733,17 +1733,72 @@ def mirror_port_unsupported(server):
     show_frame(server, MirrorStream(port, s.audio_key, s.stream_id))
 
 
-@case("mirror-other-address-again", "takes the second connection when the first one closed")
-def mirror_other_address_again(server):
+@case("mirror-other-address-again", "takes the second connection when the first one closed", args=(b"",))
+@case("mirror-other-address-sent", "takes the second connection when the first one sent and closed", args=(bytes(128),))
+def mirror_other_address_again(server, sent):
     """A sender whose stream comes from its other address connects twice before that address is used."""
     address = other_address()
     if not address:
         return
     s = server.sender().connect()
     port = stream_port(s.setup_mirror())
-    MirrorStream(port, s.audio_key, s.stream_id, address).close()
+    first = MirrorStream(port, s.audio_key, s.stream_id, address)
+    if sent:
+        first.sock.sendall(sent)
+    first.close()
     time.sleep(0.1)
     show_frame(server, MirrorStream(port, s.audio_key, s.stream_id, address))
+
+
+@case("mirror-other-address-back", "takes the connection that follows one it was still reading")
+def mirror_other_address_back(server):
+    """A stream from the sender's other address ends with much of it unread, and the sender connects again at once."""
+    address = other_address()
+    if not address:
+        return
+    s = server.sender().connect()
+    port = stream_port(s.setup_mirror())
+    first = MirrorStream(port, s.audio_key, s.stream_id, address)
+    show_frame(server, first)
+    for n in range(5):
+        first.packet((0, 0), (0, 0), bytes(1000000))
+        first.close()
+        first = MirrorStream(port, s.audio_key, s.stream_id, address)
+        if first.closed(0.3):
+            raise Problem("wrong", f"it refused connection {n + 2}")
+
+
+@case("mirror-other-address-flood", "goes on reading the stream in use")
+def mirror_other_address_flood(server):
+    """Others keep connecting to the data port while a stream that comes from the sender's other address plays."""
+    address = other_address()
+    if not address:
+        return
+    s = server.sender().connect()
+    port = stream_port(s.setup_mirror())
+    m = MirrorStream(port, s.audio_key, s.stream_id, address)
+    show_frame(server, m)
+    stop = threading.Event()
+
+    def connect():
+        while not stop.is_set():
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1, source_address=(address, 0)).close()
+            except OSError:
+                pass
+
+    threads = [threading.Thread(target=connect, daemon=True) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    try:
+        for n in range(20):
+            nal = b"\x41" + os.urandom(16).replace(b"\0", b"\1")
+            m.frame(nal)
+            expect_video(server, f"frame {n} among other connections", nal)
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
 
 
 @case("mirror-two-addresses", "shows a sender whose stream comes from its other address")

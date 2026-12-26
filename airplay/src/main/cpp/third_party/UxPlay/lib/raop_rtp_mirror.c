@@ -29,6 +29,7 @@
 #include <winsock2.h>
 #else
 #include <netinet/tcp.h>
+#include <poll.h>
 #endif
 
 #include "raop.h"
@@ -239,13 +240,17 @@ raop_rtp_mirror_prepare_socket(raop_rtp_mirror_t *raop_rtp_mirror, int fd)
     return true;
 }
 
-/* GlassOS: whether the other end has closed a connection that nothing was read from yet */
+/* GlassOS: whether the other end has closed a connection, also when what it sent before was not read yet */
+#if defined(__linux__) && !defined(POLLRDHUP)
+#define POLLRDHUP 0x2000    /* in glibc only with _GNU_SOURCE */
+#elif !defined(POLLRDHUP)
+#define POLLRDHUP 0         /* POLLHUP says it there */
+#endif
 static bool
 socket_is_closed(int fd)
 {
-    char byte;
-    int ret = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
-    return ret == 0 || (ret == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    struct pollfd pfd = { fd, POLLIN | POLLRDHUP, 0 };
+    return poll(&pfd, 1, 0) == 1 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL));
 }
 
 /* GlassOS: ends a data connection, with what had come of its packet */
@@ -371,37 +376,40 @@ raop_rtp_mirror_thread(void *arg)
                 CLOSESOCKET(other_fd);
                 other_fd = -1;
             }
+            if (stream_fd != -1 && socket_is_closed(stream_fd)) {
+                /* the sender, on its other address, may be back before the end of its last connection was read */
+                raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+            }
             if ((!from_sender && (sender_seen || stream_fd != -1 || other_fd != -1)) ||
                 !raop_rtp_mirror_prepare_socket(raop_rtp_mirror, fd)) {
                 CLOSESOCKET(fd);
-                continue;
-            }
-            if (!from_sender) {
+            } else if (!from_sender) {
                 other_fd = fd;
-                continue;
+            } else {
+                /* the sender itself: what another address began ends here */
+                if (other_fd != -1) {
+                    CLOSESOCKET(other_fd);
+                    other_fd = -1;
+                }
+                if (stream_fd != -1) {
+                    raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
+                }
+                if (!sender_seen) {
+                    /* nothing stays of its packets: keystream, codec, parameter sets, time */
+                    mirror_buffer_init_aes(raop_rtp_mirror->buffer, &raop_rtp_mirror->stream_connection_id);
+                    codec = VIDEO_CODEC_UNKNOWN;
+                    h265_video = false;
+                    conn_reset = false;
+                    free(sps_pps);
+                    sps_pps = NULL;
+                    prepend_sps_pps = false;
+                    first_packet = true;
+                }
+                sender_seen = true;
+                stream_fd = fd;
+                continue;    /* rfds is for the old one */
             }
-            /* the sender itself: what another address began ends here */
-            if (other_fd != -1) {
-                CLOSESOCKET(other_fd);
-                other_fd = -1;
-            }
-            if (stream_fd != -1) {
-                raop_rtp_mirror_drop_stream(&stream_fd, &payload, &have_header, &readstart);
-            }
-            if (!sender_seen) {
-                /* nothing stays of its packets: keystream, codec, parameter sets, time */
-                mirror_buffer_init_aes(raop_rtp_mirror->buffer, &raop_rtp_mirror->stream_connection_id);
-                codec = VIDEO_CODEC_UNKNOWN;
-                h265_video = false;
-                conn_reset = false;
-                free(sps_pps);
-                sps_pps = NULL;
-                prepend_sps_pps = false;
-                first_packet = true;
-            }
-            sender_seen = true;
-            stream_fd = fd;
-            continue;    /* rfds is for the old one */
+            /* the connection in use is still read this time round: others that keep connecting do not hold it up */
         }
 
         if (stream_fd != -1 && FD_ISSET(stream_fd, &rfds)) {

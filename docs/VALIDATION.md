@@ -6,16 +6,17 @@ Fire TV, and no real iPhone, iPad or Mac has been tried.**
 
 ## Automated checks
 
-**190 app and 65 receiver JVM tests, 119 manager tests and 3 probe tests passed**; lint reported **0 errors** and now
-fails the build if there is one. `tools/airplay/hosttest/run.sh` passed **122 of 122** cases with AddressSanitizer and
+**190 app and 67 receiver JVM tests, 119 manager tests and 3 probe tests passed**; lint reported **0 errors** and now
+fails the build if there is one. `tools/airplay/hosttest/run.sh` passed **125 of 125** cases with AddressSanitizer and
 UndefinedBehaviorSanitizer on a Mac (Apple clang), and again with ThreadSanitizer; the library before these fixes passed
-20 of the first 74. CI is set up to run the same cases on Ubuntu, which has not happened yet.
+20 of the first 74. CI runs the same cases on Ubuntu, where they pass too.
 
 ## Launcher
 
 | Check | Before | After |
 | --- | --- | --- |
 | Home pressed in Settings, and Back then Home | the focus left the top row, 3 of 3 | it stays, 3 of 3 |
+| Edit top row, then Menu while Settings is still closing | not run | Control Center opens and keeps the focus, 2 of 2 |
 | Home, then Up while Settings is still closing | not run | the focus stays where Up put it, 4 of 4 |
 | App Lock: another app opened in the moment the clock moves back an hour | not run | the unlocked app asks for the code again |
 | App Lock after the clock moves back an hour | the locked app opened without a code | the lock screen shows |
@@ -35,6 +36,7 @@ The simulated phone is the one in `tools/airplay/hosttest/sender.py`, sent to th
 | 24 unpaired requests, 18 malformed ones and 6 stalled connections during a mirror session | the picture went on, a new client was answered in 0.01 s, same process |
 | Another device asks for the code during a mirror session | it shows on a card over the picture; Back closes the card alone; it goes after 3 minutes |
 | The same during a session that Back had hidden | the code shows, and Back returns to the app in front |
+| The same while music plays without the screen | the code shows; the screen goes with it after 3 minutes, the music plays on |
 | The paired phone leaves, a device that never gave the code stays connected | no sender is counted |
 | The same phone sets its stream up again 3 times; 3 other phones take over in turn | the mirrored screen shows each time, one sender counted |
 | A phone at volume 0, then another that announces 20 % | the TV goes to 0, then to 3 of 15 |

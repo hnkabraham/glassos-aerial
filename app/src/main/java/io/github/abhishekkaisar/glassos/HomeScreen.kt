@@ -1453,9 +1453,9 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         hero.isFocusable = !block
     }
 
-    /** Home's tiles stay out of focus while any panel is over them. */
+    /** Home's tiles stay out of focus while any panel is over them, also one that still closes (its end syncs again). */
     private fun syncHomeBlock() {
-        blockHome(settings.isOpen || cc.isOpen || setup.isOpen || browser.isOpen || folderPanel.isOpen || appMenu.isOpen)
+        blockHome(settings.isOpen || settings.isClosing || cc.isOpen || cc.isClosing || setup.isOpen || browser.isOpen || folderPanel.isOpen || appMenu.isOpen)
     }
 
     fun focusDock() {
@@ -1510,8 +1510,14 @@ class HomeScreen(val ctx: Context, private val host: HomeHost, seed: HomeScreen?
         if (cc.isOpen || settings.isOpen || setup.isOpen || browser.isOpen || folderPanel.isOpen) return
         leaveMove()
         if (editMode) exitEdit()
-        // Settings still closing holds the focus: it would go back to a row that no longer shows.
-        val from = if (settings.isClosing) gear else focused()
+        // What was to follow Settings (editing the top row, the TV's own settings) would come in front of the panel.
+        settings.dropAfterClose()
+        // A panel still closing may hold the focus: it would go back to a row that no longer shows.
+        val from = when {
+            settings.isClosing && settings.hasFocus() -> gear
+            cc.isClosing && cc.hasFocus() -> cc.returnFocus
+            else -> focused()
+        }
         blockHome(true)
         cc.open(from = from)
         updateHeroRunning()

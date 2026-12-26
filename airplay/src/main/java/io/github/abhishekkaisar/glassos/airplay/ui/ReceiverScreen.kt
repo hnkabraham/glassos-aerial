@@ -54,23 +54,26 @@ object ReceiverScreen {
      * that stopped mirroring and stays connected (idle, or music without a track yet) is not: the screen goes back to
      * what was there.
      */
-    private fun inSession(s: AirPlayStatus) = s.state == State.RUNNING &&
+    fun inSession(s: AirPlayStatus) = s.state == State.RUNNING &&
         (s.pin != null || s.mode == Mode.MIRROR || s.mode == Mode.VIDEO || (s.mode == Mode.AUDIO && s.title.isNotEmpty()))
 
     /**
      * The screen closes by itself: the receiver stopped, or the session it showed ended (mirroring stopped, the PIN
      * was entered or dismissed and nothing followed). Opened by SHOW with nothing playing, it stays until Back. A
-     * session that Back had [hidden] goes back to being hidden once the code that brought the screen up is gone.
+     * session that Back had [hidden] goes back to being hidden once the code that brought the screen up is gone, and so
+     * does music that played on without a screen, if the screen came only [forCode].
      */
-    fun ended(before: AirPlayStatus, now: AirPlayStatus, hidden: Boolean = false): Boolean =
+    fun ended(before: AirPlayStatus, now: AirPlayStatus, hidden: Boolean = false, forCode: Boolean = false): Boolean =
         (before.state == State.RUNNING && now.state != State.RUNNING) || (inSession(before) && !inSession(now)) ||
-            (hidden && before.pin != null && now.pin == null)
+            (before.pin != null && now.pin == null &&
+                (hidden || (forCode && before.mode == Mode.AUDIO && now.mode == Mode.AUDIO)))
 
     /**
      * The screen opened for [t] finds nothing to show when it first hears from the receiver (the session ended while
-     * it opened): it closes. Opened by SHOW, it stays.
+     * it opened, or only one that Back had [hidden] is left): it closes. Opened by SHOW, it stays.
      */
-    fun stale(t: Trigger, now: AirPlayStatus): Boolean = t != Trigger.SHOW && !inSession(now)
+    fun stale(t: Trigger, now: AirPlayStatus, hidden: Boolean = false): Boolean =
+        t != Trigger.SHOW && (!inSession(now) || (hidden && now.pin == null))
 
     /** The screen keeps the TV awake: a sender is connected, or something shows. */
     fun keepsScreenOn(s: AirPlayStatus): Boolean = s.state == State.RUNNING && (s.connections > 0 || s.mode != Mode.IDLE || s.pin != null)
