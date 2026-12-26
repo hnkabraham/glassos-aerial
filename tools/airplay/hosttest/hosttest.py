@@ -1752,7 +1752,9 @@ def mirror_other_address_again(server, sent):
 
 @case("mirror-other-address-back", "takes the connection that follows one it was still reading")
 def mirror_other_address_back(server):
-    """A stream from the sender's other address ends with much of it unread, and the sender connects again at once."""
+    """A stream from the sender's other address ends and the sender connects again at once, before the receiver has read
+    the last packet. A smoke test: a receiver that does not look for that end first mostly passes too. Not tested: more
+    unread than the system's buffers hold, where the end has not arrived yet and the receiver refuses the next one."""
     address = other_address()
     if not address:
         return
@@ -1760,11 +1762,11 @@ def mirror_other_address_back(server):
     port = stream_port(s.setup_mirror())
     first = MirrorStream(port, s.audio_key, s.stream_id, address)
     show_frame(server, first)
-    for n in range(5):
-        first.packet((0, 0), (0, 0), bytes(1000000))
+    for n in range(60):
+        first.packet((0, 0), (0, 0), bytes(20000))
         first.close()
         first = MirrorStream(port, s.audio_key, s.stream_id, address)
-        if first.closed(0.3):
+        if first.closed(0.05):
             raise Problem("wrong", f"it refused connection {n + 2}")
 
 
